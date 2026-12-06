@@ -1,0 +1,218 @@
+.TH TODO 1 "2026-12-01" "todo 1.0.0" "User Commands"
+.SH NAME
+todo \- minimalist, atomic, POSIX-compliant shell to-do CLI
+.SH SYNOPSIS
+.B todo
+.RB [ \-f
+.IR file ]
+.RB [ ls
+.RB [ \-o | \-d | \-a ]]
+.br
+.B todo
+.RB [ \-f
+.IR file ]
+.B add
+.RB [ \-\- ]
+.I text ...
+.br
+.B todo
+.RB [ \-f
+.IR file ]
+.B add \-
+.br
+.B todo
+.RB [ \-f
+.IR file ]
+.B whisper
+.RI [ options ]
+.br
+.B todo
+.RB [ \-f
+.IR file ]
+.B done
+.RB [ \-\- ]
+.I id-prefix ...
+.br
+.B todo
+.RB [ \-f
+.IR file ]
+.B rm
+.RB [ \-\- ]
+.I id-prefix ...
+.br
+.B todo
+.BR \-h " | " \-\-help " | " \-V " | " \-\-version
+.SH DESCRIPTION
+.B todo
+manages a plain-text, single-file task list with strict Unix composability,
+atomic writes, advisory directory locking, and zero external dependencies
+beyond POSIX utilities.
+It intentionally omits search, fuzzy-finding, sync, encryption, priorities,
+and interactive UIs so standard tools (\fBgrep\fR(1), \fBfzf\fR(1),
+\fBgit\fR(1), \fBawk\fR(1), \fB$EDITOR\fR) fulfill those roles directly.
+.SH COMMANDS
+.TP
+.BR ls " [" \-o | \-d | \-a ]
+List tasks. Default command when no subcommand is given.
+.RS
+.TP
+.B \-o
+Open tasks only (default).
+.TP
+.B \-d
+Completed tasks only.
+.TP
+.B \-a
+All tasks.
+.RE
+.IP
+When stdout is a TTY, emits aligned human-readable columns with ANSI colors
+(unless \fBNO_COLOR\fR is non-empty or \fBTERM=dumb\fR) and neutralizes
+control bytes to prevent terminal escape injection.
+When stdout is not a TTY, emits canonical 5-field TSV with zero ANSI escapes.
+.TP
+.BR add " [" \-\- "] " \fItext ...\fR
+Append a new open task and print its generated 6-hex-character ID to stdout.
+Multiple arguments are joined by a single space.
+Use \fB\-\-\fR before task text starting with \fB\-\fR (e.g.,
+\fBtodo add -- -rf\fR).
+.TP
+.B add \-
+Read one task per line from stdin, skipping blank lines, and append all tasks
+atomically under a single lock and rename. Prints one generated ID per line.
+.TP
+.BR whisper " [" \fIoptions\fR ]
+Record audio from the microphone (or pass \fB\-\-audio\fR \fIpath\fR),
+transcribe speech using Whisper (\fBfaster-whisper\fR, \fBopenai-whisper\fR,
+\fBwhisper-cli\fR, an OpenAI-compatible Whisper API, or \fBTODO_WHISPER_CMD\fR),
+and append the resulting task(s) via \fBtodo add\fR.
+Supports \fB\-d\fR/\fB\-\-duration\fR, \fB\-l\fR/\fB\-\-language\fR,
+\fB\-m\fR/\fB\-\-model\fR, \fB\-e\fR/\fB\-\-engine\fR, \fB\-\-split\fR,
+\fB\-y\fR/\fB\-\-yes\fR, and \fB\-\-dry\-run\fR.
+.TP
+.BR done " [" \-\- "] " \fIid-prefix ...\fR
+Mark one or more tasks as \fBdone\fR with the current UTC ISO-8601 timestamp
+in a single atomic transaction.
+All prefixes are validated before any change is written; missing or ambiguous
+prefixes abort with no modification. Already-done tasks keep their original
+completion timestamp. Silent on stdout.
+.TP
+.BR rm " [" \-\- "] " \fIid-prefix ...\fR
+Remove one or more tasks in a single atomic transaction with all-or-nothing
+prefix validation. Silent on stdout.
+.SH ON-DISK GRAMMAR
+The task file is UTF-8 encoded, LF-terminated (\fB0x0A\fR), and created with
+mode \fB0600\fR. Blank lines and lines beginning with \fB#\fR are ignored by
+\fBls\fR and preserved verbatim across mutations.
+.PP
+Formal ABNF-style grammar for a task record:
+.PP
+.nf
+  file      = *( record / comment / blank )
+  comment   = "#" *OCTET LF
+  blank     = *( SP / HTAB ) LF
+  record    = id HTAB status HTAB created HTAB completed HTAB text LF
+  id        = 1*( ALPHA / DIGIT / "." / "_" / "-" )  ; generated: 6*HEXDIG (lower)
+  status    = "open" / "done"
+  created   = ISO8601-UTC                             ; YYYY-MM-DDTHH:MM:SSZ
+  completed = "-" / ISO8601-UTC
+  text      = 1*( SAFE-UTF8 / esc-seq )
+  esc-seq   = "\\\\" / "\\t" / "\\n" / "\\r"
+.fi
+.PP
+Only four byte sequences are escaped inside \fItext\fR:
+backslash (\fB\\\\\fR), horizontal tab (\fB\\t\fR), line feed (\fB\\n\fR),
+and carriage return (\fB\\r\fR). All other UTF-8 bytes are stored verbatim.
+.SH DURABILITY AND CONCURRENCY
+.IP \(bu 2
+Mutations stage the complete updated file to a same-directory temporary file
+created via POSIX noclobber (\fBO_CREAT|O_EXCL\fR) under \fBumask 077\fR
+(mode \fB0600\fR) and commit via atomic \fBmv\fR(1) (\fBrename\fR(2)).
+.IP \(bu 2
+Concurrent writers serialize via an atomic sibling lock directory
+(\fI.<basename>.lock\fR) containing owner PID and epoch metadata, with
+TOCTOU-safe stale-lock reclamation (\fI.reclaim\fR guard) and \fBtrap\fR
+cleanup on \fBEXIT\fR, \fBINT\fR, \fBTERM\fR, and \fBHUP\fR.
+.IP \(bu 2
+Readers (\fBls\fR) are lock-free and observe either the complete previous
+inode or the complete new inode.
+.IP \(bu 2
+Symlinked task files are resolved so atomic rename updates the underlying
+target file without replacing the symlink.
+.SH ENVIRONMENT
+.TP
+.B TODO_FILE
+Explicit path to the task file. Overrides \fBXDG_DATA_HOME\fR (overridden by
+\fB\-f\fR).
+.TP
+.B XDG_DATA_HOME
+Base directory for user data; default task file is
+\fI$XDG_DATA_HOME/todo/tasks.tsv\fR (falls back to
+\fI$HOME/.local/share/todo/tasks.tsv\fR).
+.TP
+.B NO_COLOR
+When set and non-empty, disables ANSI color sequences even on a TTY.
+.TP
+.B TERM
+When set to \fBdumb\fR, disables ANSI color sequences on a TTY.
+.TP
+.B TODO_LOCK_TIMEOUT
+Seconds to wait for lock acquisition before exiting \fB75\fR (default: 10).
+.TP
+.B TODO_LOCK_STALE
+Seconds before an unresponsive lock is treated as stale (default: 30).
+.SH EXIT STATUS
+.TP
+.B 0
+Success.
+.TP
+.B 64
+Usage error (unknown option/command, missing or empty argument).
+.TP
+.B 65
+Data error (malformed task file or ambiguous ID prefix).
+.TP
+.B 66
+Task ID not found.
+.TP
+.B 73
+I/O error (cannot create, read, or write task file, temp file, or directory).
+.TP
+.B 75
+Temporary failure (lock acquisition timed out).
+.SH EXAMPLES
+Add a task and capture its stable ID:
+.PP
+.nf
+  id=$(todo add -- "Audit rename(2) atomicity")
+.fi
+.PP
+Search tasks with \fBgrep\fR(1):
+.PP
+.nf
+  todo ls -a | grep -i "posix"
+.fi
+.PP
+Interactively pick and complete multiple tasks with \fBfzf\fR(1):
+.PP
+.nf
+  todo ls | fzf -m | cut -f1 | xargs -r todo done --
+.fi
+.PP
+Count open vs. done tasks with \fBawk\fR(1):
+.PP
+.nf
+  todo ls -a | awk -F '\\t' '{c[$2]++} END {for (k in c) print k, c[k]}'
+.fi
+.PP
+Edit directly in \fB$EDITOR\fR and version with \fBgit\fR(1):
+.PP
+.nf
+  "$EDITOR" "${TODO_FILE:-${XDG_DATA_HOME:-$HOME/.local/share}/todo/tasks.tsv}"
+.fi
+.SH SEE ALSO
+.BR awk (1),
+.BR fzf (1),
+.BR git (1),
+.BR grep (1),
+.BR rename (2)

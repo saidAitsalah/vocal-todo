@@ -1,0 +1,995 @@
+#!/bin/sh
+# todo - minimalist, atomic, POSIX-compliant shell to-do CLI
+#
+# On-disk format (UTF-8, LF-terminated, 5 tab-separated fields):
+#   <id>\t<status>\t<created>\t<completed>\t<escaped_text>\n
+#
+# Escaping in <escaped_text>:
+#   \ -> \\, TAB -> \t, LF -> \n, CR -> \r
+#
+# Exit codes:
+#   0   Success
+#   64  Usage error (EX_USAGE)
+#   65  Data error / malformed file / ambiguous ID prefix (EX_DATAERR)
+#   66  Task ID not found (EX_NOINPUT)
+#   73  Cannot create/write/read file or directory (EX_CANTCREAT)
+#   75  Lock acquisition timed out (EX_TEMPFAIL)
+
+set -eu
+umask 077
+
+VERSION="1.0.0"
+PROG_NAME="todo"
+
+EX_OK=0
+EX_USAGE=64
+EX_DATAERR=65
+EX_NOINPUT=66
+EX_CANTCREAT=73
+EX_TEMPFAIL=75
+
+LOCK_DIR=""
+LOCK_HELD=0
+RECLAIM_DIR=""
+RECLAIM_HELD=0
+TMP_FILE=""
+
+cleanup() {
+    if [ -n "${TMP_FILE}" ]; then
+        rm -f -- "${TMP_FILE}" 2>/dev/null || :
+        TMP_FILE=""
+    fi
+    if [ "${RECLAIM_HELD}" -eq 1 ] && [ -n "${RECLAIM_DIR}" ]; then
+        rm -rf -- "${RECLAIM_DIR}" 2>/dev/null || :
+        RECLAIM_HELD=0
+    fi
+    if [ "${LOCK_HELD}" -eq 1 ] && [ -n "${LOCK_DIR}" ]; then
+        _rel="${LOCK_DIR}.rel.$$"
+        if mv -- "${LOCK_DIR}" "${_rel}" 2>/dev/null; then
+            rm -rf -- "${_rel}" 2>/dev/null || :
+        else
+            rm -rf -- "${LOCK_DIR}" 2>/dev/null || :
+        fi
+        LOCK_HELD=0
+    fi
+}
+
+on_signal() {
+    _sig=$1
+    cleanup
+    trap - "${_sig}" EXIT
+    kill -"${_sig}" "$$"
+}
+
+trap 'cleanup' EXIT
+trap 'on_signal INT' INT
+trap 'on_signal TERM' TERM
+trap 'on_signal HUP' HUP
+trap - PIPE
+
+die() {
+    _code=$1
+    shift
+    printf '%s: %s\n' "${PROG_NAME}" "$*" >&2
+    exit "${_code}"
+}
+
+usage() {
+    cat <<'EOF'
+Usage:
+  todo [-f file] [ls [-o|-d|-a]]
+  todo [-f file] add [--] <text...>
+  todo [-f file] add -
+  todo [-f file] whisper [options]
+  todo [-f file] done [--] <id-prefix...>
+  todo [-f file] rm [--] <id-prefix...>
+  todo -h | --help
+  todo -V | --version
+
+Environment:
+  TODO_FILE          Override task file path
+  XDG_DATA_HOME      Base data dir (default: ~/.local/share)
+  NO_COLOR           Disable ANSI colors on TTY when non-empty
+  TODO_LOCK_TIMEOUT  Lock wait timeout in seconds (default: 10)
+  TODO_LOCK_STALE    Stale lock threshold in seconds (default: 30)
+EOF
+}
+
+default_todo_file() {
+    if [ -n "${TODO_FILE:-}" ]; then
+        printf '%s\n' "${TODO_FILE}"
+        return 0
+    fi
+    if [ -n "${XDG_DATA_HOME:-}" ]; then
+        printf '%s/todo/tasks.tsv\n' "${XDG_DATA_HOME}"
+        return 0
+    fi
+    if [ -z "${HOME:-}" ]; then
+        die "${EX_USAGE}" "HOME, XDG_DATA_HOME, or TODO_FILE must be set"
+    fi
+    printf '%s/.local/share/todo/tasks.tsv\n' "${HOME}"
+}
+
+# Resolve symlinks on the target file so atomic rename updates the target
+# rather than replacing the symlink itself.
+resolve_target_file() {
+    _p=$1
+    _hops=0
+    while [ -L "${_p}" ]; do
+        _hops=$((_hops + 1))
+        if [ "${_hops}" -gt 40 ]; then
+            die "${EX_DATAERR}" "too many levels of symbolic links: ${_p}"
+        fi
+        if ! command -v readlink >/dev/null 2>&1; then
+            break
+        fi
+        if ! _link=$(readlink "${_p}"); then
+            break
+        fi
+        case "${_link}" in
+            /*) _p=${_link} ;;
+            *)
+                _d=$(dirname -- "${_p}")
+                _p="${_d}/${_link}"
+                ;;
+        esac
+    done
+    printf '%s\n' "${_p}"
+}
+
+sleep_short() {
+    sleep 0.02 2>/dev/null || sleep 1
+}
+
+now_utc_and_epoch() {
+    date -u '+%Y-%m-%dT%H:%M:%SZ %s'
+}
+
+now_epoch() {
+    date -u '+%s'
+}
+
+# Check if the current LOCK_DIR is stale.
+# Sets LOCK_IS_STALE=1 if stale, 0 if live or within grace period.
+check_lock_stale() {
+    _stale_secs=$1
+    _now=$2
+    _pid_file="${LOCK_DIR}/pid"
+    LOCK_IS_STALE=0
+
+    if [ ! -d "${LOCK_DIR}" ]; then
+        _lock_missing_since=""
+        return 0
+    fi
+
+    if [ -r "${_pid_file}" ]; then
+        _lpid=""
+        _lepoch=""
+        if { read -r _lpid && read -r _lepoch; } 2>/dev/null < "${_pid_file}"; then
+            case "${_lpid}:${_lepoch}" in
+                *:*[!0-9]*|*[!0-9]*:*|:*|*:) ;;
+                *)
+                    _lock_missing_since=""
+                    _age=$((_now - _lepoch))
+                    # Holder PID gone and past 3s grace period -> stale.
+                    if [ "${_age}" -ge 3 ] && ! kill -0 "${_lpid}" 2>/dev/null; then
+                        LOCK_IS_STALE=1
+                        return 0
+                    fi
+                    # Hard stale threshold fallback.
+                    if [ "${_age}" -ge "${_stale_secs}" ]; then
+                        LOCK_IS_STALE=1
+                        return 0
+                    fi
+                    return 0
+                    ;;
+            esac
+        fi
+    fi
+
+    # pid file missing or incomplete: allow a 5s continuous grace period
+    # for the creator to finish writing pid after mkdir before reclaiming.
+    if [ -n "${_lock_missing_since:-}" ]; then
+        if [ $((_now - _lock_missing_since)) -ge 5 ]; then
+            LOCK_IS_STALE=1
+            return 0
+        fi
+    else
+        _lock_missing_since=${_now}
+    fi
+    return 0
+}
+
+try_reclaim_stale_lock() {
+    _stale_secs=$1
+    RECLAIM_DIR="${LOCK_DIR}.reclaim"
+
+    if mkdir -- "${RECLAIM_DIR}" 2>/dev/null; then
+        RECLAIM_HELD=1
+        # Re-verify staleness while holding the reclaim lock to avoid TOCTOU.
+        _recheck_now=$(now_epoch)
+        check_lock_stale "${_stale_secs}" "${_recheck_now}"
+        if [ "${LOCK_IS_STALE}" -eq 1 ]; then
+            _stale_tomb="${LOCK_DIR}.stale.$$"
+            if mv -- "${LOCK_DIR}" "${_stale_tomb}" 2>/dev/null; then
+                rm -rf -- "${_stale_tomb}" 2>/dev/null || :
+            fi
+            _lock_missing_since=""
+        fi
+        rm -rf -- "${RECLAIM_DIR}" 2>/dev/null || :
+        RECLAIM_HELD=0
+    fi
+}
+
+acquire_lock() {
+    _dir=$1
+    _base=$2
+    _timeout=${TODO_LOCK_TIMEOUT:-10}
+    _stale=${TODO_LOCK_STALE:-30}
+
+    case "${_timeout}" in
+        ''|*[!0-9]*) die "${EX_USAGE}" "TODO_LOCK_TIMEOUT must be a non-negative integer" ;;
+        *) ;;
+    esac
+    case "${_stale}" in
+        ''|*[!0-9]*) die "${EX_USAGE}" "TODO_LOCK_STALE must be a non-negative integer" ;;
+        *) ;;
+    esac
+
+    if [ ! -w "${_dir}" ]; then
+        die "${EX_CANTCREAT}" "directory is not writable: ${_dir}"
+    fi
+
+    LOCK_DIR="${_dir}/.${_base}.lock"
+    LOCK_NOW_ISO=""
+    LOCK_NOW_EPOCH=""
+
+    # Fast path: try uncontended lock before invoking date for deadline tracking.
+    if mkdir -- "${LOCK_DIR}" 2>/dev/null; then
+        LOCK_HELD=1
+        _dt=$(now_utc_and_epoch)
+        LOCK_NOW_ISO=${_dt% *}
+        LOCK_NOW_EPOCH=${_dt#* }
+        if ! printf '%s\n%s\n' "$$" "${LOCK_NOW_EPOCH}" > "${LOCK_DIR}/pid" 2>/dev/null; then
+            die "${EX_CANTCREAT}" "cannot write lock metadata in: ${LOCK_DIR}"
+        fi
+        return 0
+    fi
+
+    _start=$(now_epoch)
+    _deadline=$((_start + _timeout))
+    _lock_missing_since=""
+    _dir_err_count=0
+
+    while :; do
+        if mkdir -- "${LOCK_DIR}" 2>/dev/null; then
+            LOCK_HELD=1
+            _dt=$(now_utc_and_epoch)
+            LOCK_NOW_ISO=${_dt% *}
+            LOCK_NOW_EPOCH=${_dt#* }
+            if ! printf '%s\n%s\n' "$$" "${LOCK_NOW_EPOCH}" > "${LOCK_DIR}/pid" 2>/dev/null; then
+                die "${EX_CANTCREAT}" "cannot write lock metadata in: ${LOCK_DIR}"
+            fi
+            return 0
+        fi
+
+        if [ ! -d "${LOCK_DIR}" ]; then
+            _dir_err_count=$((_dir_err_count + 1))
+            if [ "${_dir_err_count}" -ge 5 ]; then
+                die "${EX_CANTCREAT}" "cannot create lock directory in: ${_dir}"
+            fi
+            continue
+        fi
+        _dir_err_count=0
+
+        _cur=$(now_epoch)
+        check_lock_stale "${_stale}" "${_cur}"
+        if [ "${LOCK_IS_STALE}" -eq 1 ]; then
+            try_reclaim_stale_lock "${_stale}"
+            continue
+        fi
+
+        if [ "${_cur}" -ge "${_deadline}" ]; then
+            die "${EX_TEMPFAIL}" "timed out waiting for lock: ${LOCK_DIR}"
+        fi
+        sleep_short
+    done
+}
+
+release_lock() {
+    if [ "${LOCK_HELD}" -eq 1 ] && [ -n "${LOCK_DIR}" ]; then
+        _rel="${LOCK_DIR}.rel.$$"
+        if mv -- "${LOCK_DIR}" "${_rel}" 2>/dev/null; then
+            rm -rf -- "${_rel}" 2>/dev/null || :
+        else
+            rm -rf -- "${LOCK_DIR}" 2>/dev/null || :
+        fi
+        LOCK_HELD=0
+    fi
+}
+
+# Create a unique temporary file in the same directory using POSIX noclobber
+# (O_CREAT | O_EXCL) under umask 077 (mode 0600).
+create_tmp_file() {
+    _dir=$1
+    _i=0
+    while [ "${_i}" -lt 100 ]; do
+        _cand="${_dir}/.todo.tmp.$$.${_i}"
+        if (set -C; : > "${_cand}") 2>/dev/null; then
+            TMP_FILE=${_cand}
+            return 0
+        fi
+        if [ ! -e "${_cand}" ] && [ ! -L "${_cand}" ]; then
+            die "${EX_CANTCREAT}" "cannot create temporary file in: ${_dir}"
+        fi
+        _i=$((_i + 1))
+    done
+    die "${EX_CANTCREAT}" "exhausted temporary file attempts in: ${_dir}"
+}
+
+ensure_writable_target() {
+    _file=$1
+    _dir=$2
+
+    if [ ! -d "${_dir}" ]; then
+        if ! mkdir -p -- "${_dir}" 2>/dev/null; then
+            die "${EX_CANTCREAT}" "cannot create directory: ${_dir}"
+        fi
+    fi
+    if [ ! -w "${_dir}" ]; then
+        die "${EX_CANTCREAT}" "directory is not writable: ${_dir}"
+    fi
+    if [ -e "${_file}" ] && [ ! -w "${_file}" ]; then
+        die "${EX_CANTCREAT}" "task file is not writable: ${_file}"
+    fi
+}
+
+commit_tmp_file() {
+    _target=$1
+    if ! mv -f -- "${TMP_FILE}" "${_target}" 2>/dev/null; then
+        die "${EX_CANTCREAT}" "failed to atomically replace: ${_target}"
+    fi
+    TMP_FILE=""
+}
+
+cmd_ls() {
+    _filter="open"
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            -o) _filter="open"; shift ;;
+            -d) _filter="done"; shift ;;
+            -a) _filter="all"; shift ;;
+            --) shift; break ;;
+            -*) die "${EX_USAGE}" "ls: unknown option: $1" ;;
+            *) break ;;
+        esac
+    done
+    if [ "$#" -gt 0 ]; then
+        die "${EX_USAGE}" "ls: unexpected operand: $1"
+    fi
+
+    if [ ! -e "${TARGET_FILE}" ]; then
+        return 0
+    fi
+    if [ ! -r "${TARGET_FILE}" ]; then
+        die "${EX_CANTCREAT}" "cannot read task file: ${TARGET_FILE}"
+    fi
+
+    _is_tty=0
+    _use_color=0
+    if [ -t 1 ]; then
+        _is_tty=1
+        if [ -z "${NO_COLOR:-}" ] && [ "${TERM:-}" != "dumb" ]; then
+            _use_color=1
+        fi
+    fi
+
+    set +e
+    LC_ALL=C TODO_SRC="${TARGET_FILE}" TODO_FILTER="${_filter}" \
+        TODO_TTY="${_is_tty}" TODO_COLOR="${_use_color}" \
+        awk '
+    function init_ctrl(    i) {
+        for (i = 0; i < 32; i++) {
+            ctrl[sprintf("%c", i)] = sprintf("\\x%02x", i)
+        }
+        ctrl[sprintf("%c", 127)] = "\\x7f"
+        ctrl["\t"] = "\t"
+    }
+    function unescape_tty(s,    n, i, c, nxt, out) {
+        out = ""
+        n = length(s)
+        for (i = 1; i <= n; i++) {
+            c = substr(s, i, 1)
+            if (c == "\\" && i < n) {
+                nxt = substr(s, i + 1, 1)
+                if (nxt == "\\") { out = out "\\"; i++; continue }
+                if (nxt == "t")  { out = out "\t"; i++; continue }
+                if (nxt == "n")  { out = out "\\n"; i++; continue }
+                if (nxt == "r")  { out = out "\\r"; i++; continue }
+            }
+            if (c in ctrl) {
+                out = out ctrl[c]
+            } else {
+                out = out c
+            }
+        }
+        return out
+    }
+    BEGIN {
+        src       = ENVIRON["TODO_SRC"]
+        filter    = ENVIRON["TODO_FILTER"]
+        is_tty    = ENVIRON["TODO_TTY"] + 0
+        use_color = ENVIRON["TODO_COLOR"] + 0
+
+        if (is_tty == 1) {
+            init_ctrl()
+            if (use_color == 1) {
+                c_reset = sprintf("%c[0m", 27)
+                c_dim   = sprintf("%c[2m", 27)
+                c_cyan  = sprintf("%c[36m", 27)
+                c_green = sprintf("%c[32m", 27)
+            } else {
+                c_reset = ""
+                c_dim   = ""
+                c_cyan  = ""
+                c_green = ""
+            }
+        }
+
+        ln = 0
+        while ((rc = (getline line < src)) > 0) {
+            ln++
+            if (line ~ /^[[:space:]]*$/ || line ~ /^#/) {
+                continue
+            }
+            nf = split(line, f, "\t")
+            if (nf != 5) {
+                printf "todo: malformed record at line %d (expected 5 tab-separated fields, got %d)\n", ln, nf > "/dev/stderr"
+                exit 65
+            }
+            id = f[1]; st = f[2]; cr = f[3]; co = f[4]; tx = f[5]
+            if (id == "" || (st != "open" && st != "done") || cr == "" || co == "" || tx == "") {
+                printf "todo: invalid record field at line %d\n", ln > "/dev/stderr"
+                exit 65
+            }
+            if (filter != "all" && st != filter) {
+                continue
+            }
+            if (is_tty == 0) {
+                printf "%s\t%s\t%s\t%s\t%s\n", id, st, cr, co, tx
+            } else {
+                day = substr(cr, 1, 10)
+                disp = unescape_tty(tx)
+                if (st == "done") {
+                    printf "%s%s%s  %s[x]%s  %s%s%s  %s%s%s\n", \
+                        c_dim, id, c_reset, \
+                        c_green, c_reset, \
+                        c_dim, day, c_reset, \
+                        c_dim, disp, c_reset
+                } else {
+                    printf "%s%s%s  [ ]  %s%s%s  %s\n", \
+                        c_cyan, id, c_reset, \
+                        c_dim, day, c_reset, \
+                        disp
+                }
+            }
+        }
+        if (rc < 0) {
+            printf "todo: cannot read task file: %s\n", src > "/dev/stderr"
+            exit 73
+        }
+        close(src)
+    }
+    '
+    _rc=$?
+    set -e
+
+    if [ "${_rc}" -ne 0 ]; then
+        exit "${_rc}"
+    fi
+}
+
+cmd_add() {
+    _saw_end_opts=0
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            --) _saw_end_opts=1; shift; break ;;
+            -) break ;;
+            -*) die "${EX_USAGE}" "add: unknown option: $1" ;;
+            *) break ;;
+        esac
+    done
+
+    _batch_stdin=0
+    if [ "$#" -eq 0 ]; then
+        die "${EX_USAGE}" "add: missing task text (pass text or '-' to read stdin)"
+    elif [ "${_saw_end_opts}" -eq 0 ] && [ "$#" -eq 1 ] && [ "$1" = "-" ]; then
+        _batch_stdin=1
+        _input_text=""
+    else
+        _old_ifs=${IFS}
+        IFS=' '
+        _input_text="$*"
+        IFS=${_old_ifs}
+        _ws=$(printf ' \t\n\r')
+        _chk=${_input_text}
+        while [ -n "${_chk}" ]; do
+            _rest=${_chk#?}
+            _ch=${_chk%"${_rest}"}
+            case "${_ws}" in
+                *"${_ch}"*) _chk=${_rest} ;;
+                *) break ;;
+            esac
+        done
+        if [ -z "${_chk}" ]; then
+            die "${EX_USAGE}" "add: task text cannot be empty"
+        fi
+    fi
+
+    ensure_writable_target "${TARGET_FILE}" "${TARGET_DIR}"
+    acquire_lock "${TARGET_DIR}" "${TARGET_BASE}"
+    create_tmp_file "${TARGET_DIR}"
+
+    _now_iso=${LOCK_NOW_ISO}
+    _now_ep=${LOCK_NOW_EPOCH}
+
+    _src_exists=0
+    if [ -e "${TARGET_FILE}" ]; then
+        _src_exists=1
+    fi
+
+    set +e
+    if [ "${_batch_stdin}" -eq 1 ]; then
+        LC_ALL=C TODO_OUT="${TMP_FILE}" TODO_NOW="${_now_iso}" TODO_EPOCH="${_now_ep}" TODO_PID="$$" \
+            TODO_SRC="${TARGET_FILE}" TODO_SRC_EXISTS="${_src_exists}" \
+            awk '
+        function init_ord(    i) {
+            for (i = 1; i < 256; i++) {
+                ord[sprintf("%c", i)] = i
+            }
+        }
+        function hash24(s,    n, i, h, c) {
+            h = 5381
+            n = length(s)
+            for (i = 1; i <= n; i++) {
+                c = substr(s, i, 1)
+                h = (h * 33 + (c in ord ? ord[c] : 0)) % 16777216
+            }
+            return sprintf("%06x", h)
+        }
+        function escape_text(s,    n, i, c, out) {
+            out = ""
+            n = length(s)
+            for (i = 1; i <= n; i++) {
+                c = substr(s, i, 1)
+                if (c == "\\")      out = out "\\\\"
+                else if (c == "\t") out = out "\\t"
+                else if (c == "\n") out = out "\\n"
+                else if (c == "\r") out = out "\\r"
+                else                out = out c
+            }
+            return out
+        }
+        function load_existing(    line, rc, f, nf, ln) {
+            if (ENVIRON["TODO_SRC_EXISTS"] != "1") return
+            ln = 0
+            while ((rc = (getline line < ENVIRON["TODO_SRC"])) > 0) {
+                ln++
+                if (line ~ /^[[:space:]]*$/ || line ~ /^#/) {
+                    print line > out_file
+                    continue
+                }
+                nf = split(line, f, "\t")
+                if (nf != 5 || f[1] == "" || (f[2] != "open" && f[2] != "done") || f[3] == "" || f[4] == "" || f[5] == "") {
+                    printf "todo: malformed record at line %d\n", ln > "/dev/stderr"
+                    aborted = 65
+                    exit 65
+                }
+                seen[f[1]] = 1
+                print line > out_file
+            }
+            if (rc < 0) {
+                printf "todo: cannot read task file\n" > "/dev/stderr"
+                aborted = 73
+                exit 73
+            }
+            close(ENVIRON["TODO_SRC"])
+        }
+        BEGIN {
+            aborted  = 0
+            init_ord()
+            out_file = ENVIRON["TODO_OUT"]
+            now_iso  = ENVIRON["TODO_NOW"]
+            now_ep   = ENVIRON["TODO_EPOCH"]
+            pid      = ENVIRON["TODO_PID"]
+            added    = 0
+            load_existing()
+        }
+        {
+            raw = $0
+            sub(/\r$/, "", raw)
+            chk = raw
+            gsub(/[ \t\r\n]/, "", chk)
+            if (chk == "") next
+            esc = escape_text(raw)
+            salt = 0
+            do {
+                id = hash24(now_ep ":" pid ":" added ":" salt ":" esc)
+                salt++
+            } while (id in seen)
+            seen[id] = 1
+            added++
+            printf "%s\topen\t%s\t-\t%s\n", id, now_iso, esc > out_file
+            printf "%s\n", id
+        }
+        END {
+            if (aborted != 0) exit aborted
+            if (added == 0) {
+                printf "todo: add: no non-empty tasks provided on stdin\n" > "/dev/stderr"
+                exit 64
+            }
+            if (close(out_file) != 0) {
+                printf "todo: failed to write temporary file\n" > "/dev/stderr"
+                exit 73
+            }
+        }
+        '
+        _rc=$?
+    else
+        LC_ALL=C TODO_INPUT="${_input_text}" TODO_OUT="${TMP_FILE}" TODO_NOW="${_now_iso}" \
+            TODO_EPOCH="${_now_ep}" TODO_PID="$$" TODO_SRC="${TARGET_FILE}" TODO_SRC_EXISTS="${_src_exists}" \
+            awk '
+        function init_ord(    i) {
+            for (i = 1; i < 256; i++) {
+                ord[sprintf("%c", i)] = i
+            }
+        }
+        function hash24(s,    n, i, h, c) {
+            h = 5381
+            n = length(s)
+            for (i = 1; i <= n; i++) {
+                c = substr(s, i, 1)
+                h = (h * 33 + (c in ord ? ord[c] : 0)) % 16777216
+            }
+            return sprintf("%06x", h)
+        }
+        function escape_text(s,    n, i, c, out) {
+            out = ""
+            n = length(s)
+            for (i = 1; i <= n; i++) {
+                c = substr(s, i, 1)
+                if (c == "\\")      out = out "\\\\"
+                else if (c == "\t") out = out "\\t"
+                else if (c == "\n") out = out "\\n"
+                else if (c == "\r") out = out "\\r"
+                else                out = out c
+            }
+            return out
+        }
+        BEGIN {
+            init_ord()
+            out_file = ENVIRON["TODO_OUT"]
+            now_iso  = ENVIRON["TODO_NOW"]
+            now_ep   = ENVIRON["TODO_EPOCH"]
+            pid      = ENVIRON["TODO_PID"]
+            raw      = ENVIRON["TODO_INPUT"]
+
+            if (ENVIRON["TODO_SRC_EXISTS"] == "1") {
+                ln = 0
+                while ((rc = (getline line < ENVIRON["TODO_SRC"])) > 0) {
+                    ln++
+                    if (line ~ /^[[:space:]]*$/ || line ~ /^#/) {
+                        print line > out_file
+                        continue
+                    }
+                    nf = split(line, f, "\t")
+                    if (nf != 5 || f[1] == "" || (f[2] != "open" && f[2] != "done") || f[3] == "" || f[4] == "" || f[5] == "") {
+                        printf "todo: malformed record at line %d\n", ln > "/dev/stderr"
+                        exit 65
+                    }
+                    seen[f[1]] = 1
+                    print line > out_file
+                }
+                if (rc < 0) {
+                    printf "todo: cannot read task file\n" > "/dev/stderr"
+                    exit 73
+                }
+                close(ENVIRON["TODO_SRC"])
+            }
+
+            esc = escape_text(raw)
+            salt = 0
+            do {
+                id = hash24(now_ep ":" pid ":" salt ":" esc)
+                salt++
+            } while (id in seen)
+
+            printf "%s\topen\t%s\t-\t%s\n", id, now_iso, esc > out_file
+            if (close(out_file) != 0) {
+                printf "todo: failed to write temporary file\n" > "/dev/stderr"
+                exit 73
+            }
+            printf "%s\n", id
+        }
+        '
+        _rc=$?
+    fi
+    set -e
+
+    if [ "${_rc}" -ne 0 ]; then
+        exit "${_rc}"
+    fi
+
+    commit_tmp_file "${TARGET_FILE}"
+    release_lock
+}
+
+cmd_mutate() {
+    _mode=$1
+    shift
+
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            --) shift; break ;;
+            -*) die "${EX_USAGE}" "${_mode}: unknown option: $1" ;;
+            *) break ;;
+        esac
+    done
+
+    if [ "$#" -eq 0 ]; then
+        die "${EX_USAGE}" "${_mode}: missing task ID"
+    fi
+
+    # Pack requested ID prefixes with ASCII RS (0x1e) delimiter via environment.
+    _rs=$(printf '\036')
+    _ids_packed=""
+    for _arg in "$@"; do
+        if [ -z "${_arg}" ]; then
+            die "${EX_USAGE}" "${_mode}: empty task ID"
+        fi
+        case "${_arg}" in
+            *"${_rs}"*|*"	"*|*"
+"*)
+                die "${EX_USAGE}" "${_mode}: invalid characters in task ID"
+                ;;
+            *) ;;
+        esac
+        if [ -z "${_ids_packed}" ]; then
+            _ids_packed=${_arg}
+        else
+            _ids_packed="${_ids_packed}${_rs}${_arg}"
+        fi
+    done
+
+    if [ ! -e "${TARGET_FILE}" ]; then
+        die "${EX_NOINPUT}" "${_mode}: task not found: $1"
+    fi
+
+    ensure_writable_target "${TARGET_FILE}" "${TARGET_DIR}"
+    acquire_lock "${TARGET_DIR}" "${TARGET_BASE}"
+    create_tmp_file "${TARGET_DIR}"
+
+    _now_iso=""
+    if [ "${_mode}" = "done" ]; then
+        _now_iso=${LOCK_NOW_ISO}
+    fi
+
+    set +e
+    LC_ALL=C TODO_SRC="${TARGET_FILE}" TODO_MODE="${_mode}" TODO_IDS="${_ids_packed}" \
+        TODO_RS="${_rs}" TODO_NOW="${_now_iso}" TODO_OUT="${TMP_FILE}" \
+        awk '
+    BEGIN {
+        src      = ENVIRON["TODO_SRC"]
+        mode     = ENVIRON["TODO_MODE"]
+        now_iso  = ENVIRON["TODO_NOW"]
+        out_file = ENVIRON["TODO_OUT"]
+        nreq     = split(ENVIRON["TODO_IDS"], req, ENVIRON["TODO_RS"])
+        nlines   = 0
+
+        while ((rc = (getline line < src)) > 0) {
+            nlines++
+            raw_line[nlines] = line
+            if (line ~ /^[[:space:]]*$/ || line ~ /^#/) {
+                is_rec[nlines] = 0
+                continue
+            }
+            nf = split(line, f, "\t")
+            if (nf != 5 || f[1] == "" || (f[2] != "open" && f[2] != "done") || f[3] == "" || f[4] == "" || f[5] == "") {
+                printf "todo: malformed record at line %d\n", nlines > "/dev/stderr"
+                exit 65
+            }
+            is_rec[nlines] = 1
+            rec_id[nlines] = f[1]
+            rec_st[nlines] = f[2]
+            rec_cr[nlines] = f[3]
+            rec_co[nlines] = f[4]
+            rec_tx[nlines] = f[5]
+        }
+        if (rc < 0) {
+            printf "todo: cannot read task file: %s\n", src > "/dev/stderr"
+            exit 73
+        }
+        close(src)
+
+        # Resolve every requested ID prefix before mutating (all-or-nothing).
+        for (r = 1; r <= nreq; r++) {
+            p = req[r]
+            plen = length(p)
+            exact = 0
+            matches = 0
+            match_list = ""
+            matched_idx = 0
+            for (i = 1; i <= nlines; i++) {
+                if (!is_rec[i]) continue
+                id = rec_id[i]
+                if (id == p) {
+                    exact = i
+                    break
+                }
+                if (substr(id, 1, plen) == p) {
+                    matches++
+                    matched_idx = i
+                    match_list = (match_list == "" ? id : match_list ", " id)
+                }
+            }
+            if (exact > 0) {
+                target[exact] = 1
+            } else if (matches == 1) {
+                target[matched_idx] = 1
+            } else if (matches == 0) {
+                printf "todo: %s: task not found: %s\n", mode, p > "/dev/stderr"
+                exit 66
+            } else {
+                printf "todo: %s: ambiguous ID prefix \"%s\" (matches: %s)\n", mode, p, match_list > "/dev/stderr"
+                exit 65
+            }
+        }
+
+        printf "" > out_file
+        for (i = 1; i <= nlines; i++) {
+            if (!is_rec[i]) {
+                print raw_line[i] > out_file
+                continue
+            }
+            if (i in target) {
+                if (mode == "rm") {
+                    continue
+                }
+                if (mode == "done") {
+                    if (rec_st[i] != "done") {
+                        rec_st[i] = "done"
+                        rec_co[i] = now_iso
+                    }
+                }
+            }
+            printf "%s\t%s\t%s\t%s\t%s\n", rec_id[i], rec_st[i], rec_cr[i], rec_co[i], rec_tx[i] > out_file
+        }
+        if (close(out_file) != 0) {
+            printf "todo: failed to write temporary file\n" > "/dev/stderr"
+            exit 73
+        }
+    }
+    '
+    _rc=$?
+    set -e
+
+    if [ "${_rc}" -ne 0 ]; then
+        exit "${_rc}"
+    fi
+
+    commit_tmp_file "${TARGET_FILE}"
+    release_lock
+}
+
+cmd_whisper() {
+    _w_file=$1
+    shift
+
+    _self_dir=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+    _helper="${_self_dir}/todo-whisper"
+    if [ ! -f "${_helper}" ]; then
+        die "${EX_CANTCREAT}" "whisper: helper not found: ${_helper}"
+    fi
+
+    _py=""
+    if command -v python3 >/dev/null 2>&1 && python3 -c '' >/dev/null 2>&1; then
+        _py="python3"
+    elif command -v python >/dev/null 2>&1 && python -c '' >/dev/null 2>&1; then
+        _py="python"
+    else
+        die "${EX_CANTCREAT}" "whisper: python3 is required for voice input"
+    fi
+
+    _helper_arg=${_helper}
+    _file_arg=${_w_file}
+    if command -v cygpath >/dev/null 2>&1; then
+        _helper_arg=$(cygpath -w -- "${_helper}")
+        if [ -n "${_file_arg}" ]; then
+            _file_arg=$(cygpath -w -- "${_file_arg}")
+        fi
+    fi
+
+    if [ -n "${_file_arg}" ]; then
+        exec "${_py}" "${_helper_arg}" -f "${_file_arg}" "$@"
+    else
+        exec "${_py}" "${_helper_arg}" "$@"
+    fi
+}
+
+main() {
+    _file_override=""
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            -h|--help)
+                usage
+                exit "${EX_OK}"
+                ;;
+            -V|--version)
+                printf '%s %s\n' "${PROG_NAME}" "${VERSION}"
+                exit "${EX_OK}"
+                ;;
+            -f)
+                shift
+                if [ "$#" -eq 0 ] || [ -z "$1" ]; then
+                    die "${EX_USAGE}" "-f requires a file path"
+                fi
+                _file_override=$1
+                shift
+                ;;
+            --)
+                shift
+                break
+                ;;
+            -*)
+                die "${EX_USAGE}" "unknown option: $1"
+                ;;
+            *)
+                break
+                ;;
+        esac
+    done
+
+    if [ -n "${_file_override}" ]; then
+        _raw_file=${_file_override}
+    else
+        _raw_file=$(default_todo_file)
+    fi
+
+    if [ -L "${_raw_file}" ]; then
+        TARGET_FILE=$(resolve_target_file "${_raw_file}")
+    else
+        TARGET_FILE=${_raw_file}
+    fi
+    case "${TARGET_FILE}" in
+        */*)
+            TARGET_DIR=${TARGET_FILE%/*}
+            if [ -z "${TARGET_DIR}" ]; then
+                TARGET_DIR="/"
+            fi
+            TARGET_BASE=${TARGET_FILE##*/}
+            ;;
+        *)
+            TARGET_DIR="."
+            TARGET_BASE=${TARGET_FILE}
+            ;;
+    esac
+
+    if [ "$#" -eq 0 ]; then
+        cmd_ls
+        return 0
+    fi
+
+    _sub=$1
+    shift
+    case "${_sub}" in
+        ls)        cmd_ls "$@" ;;
+        add)       cmd_add "$@" ;;
+        whisper)   cmd_whisper "${_file_override}" "$@" ;;
+        done)      cmd_mutate "done" "$@" ;;
+        rm)        cmd_mutate "rm" "$@" ;;
+        -h|--help) usage ;;
+        *)         die "${EX_USAGE}" "unknown command: ${_sub}" ;;
+    esac
+}
+
+main "$@"

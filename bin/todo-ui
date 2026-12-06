@@ -1,0 +1,888 @@
+#!/usr/bin/env python3
+"""
+todo-ui - Minimalist interactive terminal UI built strictly on top of bin/todo.
+
+Architecture:
+  - Never reads or writes the task file directly.
+  - Every operation delegates to bin/todo (preserving atomic rename(2), lockdir
+    concurrency, 0600 permissions, and TSV escaping invariants).
+  - Zero third-party dependencies (Python 3 standard library only).
+  - Works natively on Linux/macOS (termios/tty) and Windows Terminal/PowerShell
+    (msvcrt + Win32 VT100 console mode), with a line-mode fallback if stdin is
+    not a raw-key terminal.
+"""
+
+from __future__ import annotations
+
+import importlib.machinery
+import importlib.util
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+from dataclasses import dataclass
+from typing import Callable, List, Optional, Tuple
+
+ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+TODO_BIN = os.path.join(ROOT_DIR, "bin", "todo")
+WHISPER_BIN = os.path.join(ROOT_DIR, "bin", "todo-whisper")
+
+
+def load_whisper_module():
+    """Lazily load bin/todo-whisper as a Python module."""
+    if "todo_whisper" in sys.modules:
+        return sys.modules["todo_whisper"]
+    if not os.path.isfile(WHISPER_BIN):
+        raise RuntimeError(f"todo-whisper helper not found: {WHISPER_BIN}")
+    loader = importlib.machinery.SourceFileLoader("todo_whisper", WHISPER_BIN)
+    spec = importlib.util.spec_from_loader("todo_whisper", loader)
+    if spec is None:
+        raise RuntimeError("failed to load todo-whisper module")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["todo_whisper"] = mod
+    loader.exec_module(mod)
+    return mod
+
+FILTERS = ("open", "done", "all")
+
+# ANSI control sequences
+ALT_ON = "\x1b[?1049h"
+ALT_OFF = "\x1b[?1049l"
+CURSOR_HIDE = "\x1b[?25l"
+CURSOR_SHOW = "\x1b[?25h"
+CLEAR_HOME = "\x1b[2J\x1b[H"
+CLEAR_LINE = "\x1b[K"
+
+
+@dataclass
+class Task:
+    id: str
+    status: str
+    created: str
+    completed: str
+    raw_text: str
+    display_text: str
+
+
+def unescape_for_display(text: str) -> str:
+    """Decode TSV field-5 escapes and neutralize raw control bytes for safe TTY rendering."""
+    out: List[str] = []
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch == "\\" and i + 1 < n:
+            nxt = text[i + 1]
+            if nxt == "\\":
+                out.append("\\")
+                i += 2
+                continue
+            if nxt == "t":
+                out.append("    ")
+                i += 2
+                continue
+            if nxt == "n":
+                out.append("\\n")
+                i += 2
+                continue
+            if nxt == "r":
+                out.append("\\r")
+                i += 2
+                continue
+        code = ord(ch)
+        if code < 32 or code == 127:
+            out.append(f"\\x{code:02x}")
+        else:
+            out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def win_to_posix_path(path: str) -> str:
+    """Convert a Windows path (C:\\foo\\bar) to MSYS/Git-Bash POSIX form (/c/foo/bar)."""
+    if not path:
+        return path
+    m = re.match(r"^([A-Za-z]):[\\/](.*)$", path)
+    if m:
+        drive = m.group(1).lower()
+        rest = m.group(2).replace("\\", "/")
+        return f"/{drive}/{rest}"
+    return path.replace("\\", "/")
+
+
+def find_posix_shell() -> Tuple[str, Optional[str]]:
+    """Return (shell_executable, extra_bin_dir_for_PATH)."""
+    env_sh = os.environ.get("TODO_SH")
+    if env_sh and os.path.isfile(env_sh):
+        return env_sh, os.path.dirname(env_sh) if os.name == "nt" else None
+
+    if os.name != "nt":
+        for cand in ("/bin/dash", "/usr/bin/dash", "/bin/sh"):
+            if os.path.isfile(cand):
+                return cand, None
+        found = shutil.which("sh") or "/bin/sh"
+        return found, None
+
+    # Windows: locate Git for Windows usr/bin (contains dash, sh, awk, date, mkdir, mv, rm)
+    candidates = [
+        r"C:\Program Files\Git\usr\bin",
+        r"C:\Program Files (x86)\Git\usr\bin",
+        os.path.expandvars(r"%LOCALAPPDATA%\Programs\Git\usr\bin"),
+    ]
+    git_exe = shutil.which("git")
+    if git_exe:
+        git_root = os.path.dirname(os.path.dirname(git_exe))
+        candidates.insert(0, os.path.join(git_root, "usr", "bin"))
+
+    for bin_dir in candidates:
+        for name in ("dash.exe", "sh.exe"):
+            exe = os.path.join(bin_dir, name)
+            if os.path.isfile(exe):
+                return exe, bin_dir
+
+    found = shutil.which("sh")
+    if found:
+        return found, os.path.dirname(found)
+    raise RuntimeError(
+        "Could not find a POSIX shell (sh/dash). Install Git for Windows or set TODO_SH."
+    )
+
+
+class TodoBackend:
+    """Thin subprocess bridge to bin/todo. Never touches the task file directly."""
+
+    def __init__(self, todo_bin: str = TODO_BIN, file_override: Optional[str] = None):
+        self.todo_bin = todo_bin
+        self.file_override = file_override
+        self.shell_exe, self.extra_bin_dir = find_posix_shell()
+
+    def _build_env(self) -> dict:
+        env = dict(os.environ)
+        if os.name == "nt":
+            if self.extra_bin_dir:
+                env["PATH"] = self.extra_bin_dir + os.pathsep + env.get("PATH", "")
+            for key in ("TODO_FILE", "XDG_DATA_HOME", "HOME"):
+                if env.get(key):
+                    env[key] = win_to_posix_path(env[key])
+            if not env.get("HOME") and env.get("USERPROFILE"):
+                env["HOME"] = win_to_posix_path(env["USERPROFILE"])
+        return env
+
+    def _cmd(self, args: List[str]) -> List[str]:
+        script = win_to_posix_path(self.todo_bin) if os.name == "nt" else self.todo_bin
+        cmd = [self.shell_exe, script]
+        if self.file_override:
+            f_arg = (
+                win_to_posix_path(self.file_override)
+                if os.name == "nt"
+                else self.file_override
+            )
+            cmd.extend(["-f", f_arg])
+        cmd.extend(args)
+        return cmd
+
+    def run(self, args: List[str]) -> Tuple[int, str, str]:
+        proc = subprocess.run(
+            self._cmd(args),
+            env=self._build_env(),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        return proc.returncode, proc.stdout, proc.stderr.strip()
+
+    def list_all(self) -> Tuple[List[Task], Optional[str]]:
+        rc, out, err = self.run(["ls", "-a"])
+        if rc != 0:
+            return [], err or f"todo ls failed (exit {rc})"
+        tasks: List[Task] = []
+        for line in out.splitlines():
+            if not line:
+                continue
+            parts = line.split("\t")
+            if len(parts) != 5:
+                continue
+            tid, status, created, completed, raw_text = parts
+            tasks.append(
+                Task(
+                    id=tid,
+                    status=status,
+                    created=created,
+                    completed=completed,
+                    raw_text=raw_text,
+                    display_text=unescape_for_display(raw_text),
+                )
+            )
+        return tasks, None
+
+    def add(self, text: str) -> Tuple[Optional[str], Optional[str]]:
+        rc, out, err = self.run(["add", "--", text])
+        if rc != 0:
+            return None, err or f"todo add failed (exit {rc})"
+        return out.strip(), None
+
+    def mark_done(self, task_id: str) -> Optional[str]:
+        rc, _out, err = self.run(["done", "--", task_id])
+        if rc != 0:
+            return err or f"todo done failed (exit {rc})"
+        return None
+
+    def remove(self, task_id: str) -> Optional[str]:
+        rc, _out, err = self.run(["rm", "--", task_id])
+        if rc != 0:
+            return err or f"todo rm failed (exit {rc})"
+        return None
+
+    def display_target(self) -> str:
+        if self.file_override:
+            return self.file_override
+        if os.environ.get("TODO_FILE"):
+            return os.environ["TODO_FILE"]
+        xdg = os.environ.get("XDG_DATA_HOME")
+        if xdg:
+            return os.path.join(xdg, "todo", "tasks.tsv")
+        return "~/.local/share/todo/tasks.tsv"
+
+
+class UIState:
+    """Pure UI state machine (testable independently of terminal I/O)."""
+
+    def __init__(
+        self,
+        backend: TodoBackend,
+        use_color: bool = True,
+        voice_controller=None,
+        on_before_transcribe: Optional[Callable[[], None]] = None,
+    ):
+        self.backend = backend
+        self.use_color = use_color
+        self.voice_controller = voice_controller
+        self.on_before_transcribe = on_before_transcribe
+        self.tasks: List[Task] = []
+        self.filter_mode: str = "open"
+        self.cursor: int = 0
+        self.scroll: int = 0
+        self.mode: str = "normal"  # "normal" | "add" | "confirm_rm" | "voice_rec"
+        self.input_buf: str = ""
+        self.status_msg: str = ""
+        self.status_is_err: bool = False
+        self.should_quit: bool = False
+        self.reload()
+
+    def _get_voice_controller(self):
+        if self.voice_controller is None:
+            mod = load_whisper_module()
+            self.voice_controller = mod.VoiceController()
+        return self.voice_controller
+
+    def reload(self, select_id: Optional[str] = None) -> None:
+        tasks, err = self.backend.list_all()
+        if err:
+            self.set_status(err, is_err=True)
+            return
+        self.tasks = tasks
+        vis = self.visible_tasks()
+        if select_id:
+            for idx, t in enumerate(vis):
+                if t.id == select_id:
+                    self.cursor = idx
+                    return
+        self.clamp_cursor()
+
+    def set_status(self, msg: str, is_err: bool = False) -> None:
+        self.status_msg = msg
+        self.status_is_err = is_err
+
+    def visible_tasks(self) -> List[Task]:
+        if self.filter_mode == "all":
+            return self.tasks
+        return [t for t in self.tasks if t.status == self.filter_mode]
+
+    def counts(self) -> Tuple[int, int, int]:
+        n_open = sum(1 for t in self.tasks if t.status == "open")
+        n_done = len(self.tasks) - n_open
+        return n_open, n_done, len(self.tasks)
+
+    def clamp_cursor(self) -> None:
+        vis = self.visible_tasks()
+        if not vis:
+            self.cursor = 0
+            self.scroll = 0
+        else:
+            self.cursor = max(0, min(self.cursor, len(vis) - 1))
+
+    def selected_task(self) -> Optional[Task]:
+        vis = self.visible_tasks()
+        if 0 <= self.cursor < len(vis):
+            return vis[self.cursor]
+        return None
+
+    def handle_key(self, key: str) -> None:
+        if self.mode == "add":
+            self._handle_add_key(key)
+        elif self.mode == "confirm_rm":
+            self._handle_confirm_rm_key(key)
+        elif self.mode == "voice_rec":
+            self._handle_voice_rec_key(key)
+        else:
+            self._handle_normal_key(key)
+
+    def _handle_normal_key(self, key: str) -> None:
+        vis = self.visible_tasks()
+        if key in ("q", "CTRL_C", "CTRL_D"):
+            self.should_quit = True
+        elif key in ("j", "DOWN"):
+            if vis:
+                self.cursor = min(len(vis) - 1, self.cursor + 1)
+        elif key in ("k", "UP"):
+            if vis:
+                self.cursor = max(0, self.cursor - 1)
+        elif key in ("g", "HOME"):
+            self.cursor = 0
+        elif key in ("G", "END"):
+            if vis:
+                self.cursor = len(vis) - 1
+        elif key == "PGDN":
+            if vis:
+                self.cursor = min(len(vis) - 1, self.cursor + 10)
+        elif key == "PGUP":
+            if vis:
+                self.cursor = max(0, self.cursor - 10)
+        elif key == "1":
+            self.filter_mode = "open"
+            self.cursor = 0
+            self.scroll = 0
+        elif key == "2":
+            self.filter_mode = "done"
+            self.cursor = 0
+            self.scroll = 0
+        elif key == "3":
+            self.filter_mode = "all"
+            self.cursor = 0
+            self.scroll = 0
+        elif key == "TAB":
+            idx = FILTERS.index(self.filter_mode)
+            self.filter_mode = FILTERS[(idx + 1) % len(FILTERS)]
+            self.cursor = 0
+            self.scroll = 0
+        elif key == "a":
+            self.mode = "add"
+            self.input_buf = ""
+            self.set_status("")
+        elif key == "v":
+            try:
+                vc = self._get_voice_controller()
+                vc.start_recording()
+                self.mode = "voice_rec"
+                self.set_status("[REC] Listening (Whisper)... Press Enter/Space to stop")
+            except Exception as exc:
+                first_line = str(exc).splitlines()[0] if str(exc) else "voice unavailable"
+                self.set_status(f"whisper: {first_line}", is_err=True)
+        elif key in ("ENTER", " "):
+            task = self.selected_task()
+            if not task:
+                return
+            if task.status == "done":
+                self.set_status(f"{task.id} is already done")
+                return
+            err = self.backend.mark_done(task.id)
+            if err:
+                self.set_status(err, is_err=True)
+            else:
+                self.set_status(f"completed {task.id}")
+                self.reload()
+        elif key in ("x", "DELETE"):
+            task = self.selected_task()
+            if task:
+                self.mode = "confirm_rm"
+                self.set_status(f"Delete {task.id} ({task.display_text[:36]})? [y/N]")
+        elif key == "r":
+            self.reload()
+            self.set_status("reloaded")
+
+    def _handle_add_key(self, key: str) -> None:
+        if key in ("ESC", "CTRL_C"):
+            self.mode = "normal"
+            self.input_buf = ""
+            self.set_status("cancelled")
+        elif key == "ENTER":
+            text = self.input_buf.strip()
+            self.mode = "normal"
+            self.input_buf = ""
+            if not text:
+                self.set_status("empty task ignored")
+                return
+            tid, err = self.backend.add(text)
+            if err:
+                self.set_status(err, is_err=True)
+            else:
+                if self.filter_mode == "done":
+                    self.filter_mode = "open"
+                self.reload(select_id=tid)
+                self.set_status(f"added {tid}")
+        elif key == "BACKSPACE":
+            self.input_buf = self.input_buf[:-1]
+        elif len(key) == 1 and ord(key) >= 32:
+            self.input_buf += key
+
+    def _handle_voice_rec_key(self, key: str) -> None:
+        if key in ("ESC", "CTRL_C", "q"):
+            try:
+                if self.voice_controller is not None:
+                    self.voice_controller.cancel_recording()
+            except Exception:
+                pass
+            self.mode = "normal"
+            self.set_status("voice cancelled")
+        elif key in ("ENTER", " "):
+            self.set_status("Transcribing with Whisper...")
+            if self.on_before_transcribe is not None:
+                self.on_before_transcribe()
+            try:
+                vc = self._get_voice_controller()
+                text = vc.stop_and_transcribe().strip()
+            except Exception as exc:
+                first_line = str(exc).splitlines()[0] if str(exc) else "transcription failed"
+                self.mode = "normal"
+                self.set_status(f"whisper: {first_line}", is_err=True)
+                return
+            if not text:
+                self.mode = "normal"
+                self.set_status("whisper: no speech detected", is_err=True)
+                return
+            self.mode = "add"
+            self.input_buf = text
+            self.set_status("Whisper transcribed (Enter save | edit | Esc cancel)")
+
+    def _handle_confirm_rm_key(self, key: str) -> None:
+        task = self.selected_task()
+        self.mode = "normal"
+        if key in ("y", "Y") and task:
+            err = self.backend.remove(task.id)
+            if err:
+                self.set_status(err, is_err=True)
+            else:
+                self.set_status(f"removed {task.id}")
+                self.reload()
+        else:
+            self.set_status("cancelled")
+
+    def render(self, width: int, height: int) -> str:
+        width = max(40, width)
+        height = max(10, height)
+
+        c_reset = "\x1b[0m" if self.use_color else ""
+        c_bold = "\x1b[1m" if self.use_color else ""
+        c_dim = "\x1b[2m" if self.use_color else ""
+        c_cyan = "\x1b[36m" if self.use_color else ""
+        c_green = "\x1b[32m" if self.use_color else ""
+        c_red = "\x1b[31m" if self.use_color else ""
+        c_rev = "\x1b[7m" if self.use_color else ""
+
+        n_open, n_done, n_all = self.counts()
+
+        def tab(num: str, label: str, count: int, active: bool) -> str:
+            txt = f"[{num}] {label} ({count})"
+            if active:
+                return f"{c_bold}{c_cyan}{txt}{c_reset}" if self.use_color else f"*{txt}*"
+            return f"{c_dim}{txt}{c_reset}"
+
+        tabs = "  ".join(
+            [
+                tab("1", "open", n_open, self.filter_mode == "open"),
+                tab("2", "done", n_done, self.filter_mode == "done"),
+                tab("3", "all", n_all, self.filter_mode == "all"),
+            ]
+        )
+        target_label = self.backend.display_target()
+        if len(target_label) > max(12, width - 52):
+            target_label = "..." + target_label[-(max(9, width - 55)) :]
+
+        lines: List[str] = []
+        lines.append(
+            f"{c_bold}todo{c_reset}  {tabs}  {c_dim}{target_label}{c_reset}{CLEAR_LINE}"
+        )
+        rule = "-" * width
+        lines.append(f"{c_dim}{rule}{c_reset}{CLEAR_LINE}")
+
+        # Reserve 2 top lines + 3 bottom lines (rule + status/input + help)
+        list_height = max(1, height - 5)
+        vis = self.visible_tasks()
+        self.clamp_cursor()
+
+        if self.cursor < self.scroll:
+            self.scroll = self.cursor
+        elif self.cursor >= self.scroll + list_height:
+            self.scroll = self.cursor - list_height + 1
+
+        if not vis:
+            empty_msg = (
+                "No open tasks. Press 'a' to add one or 'v' for voice (Whisper)."
+                if self.filter_mode == "open"
+                else f"No tasks in '{self.filter_mode}' view."
+            )
+            lines.append(f"  {c_dim}{empty_msg}{c_reset}{CLEAR_LINE}")
+            for _ in range(list_height - 1):
+                lines.append(CLEAR_LINE)
+        else:
+            end = min(len(vis), self.scroll + list_height)
+            # Columns: "> " (2) + id (6) + "  " (2) + "[ ]" (3) + "  " (2) + date (10) + "  " (2) = 27
+            max_text_w = max(8, width - 27)
+            for idx in range(self.scroll, end):
+                t = vis[idx]
+                selected = idx == self.cursor
+                day = t.created[:10]
+                text = t.display_text
+                if len(text) > max_text_w:
+                    text = text[: max_text_w - 1] + "~"
+                marker = ">" if selected else " "
+                box = "[x]" if t.status == "done" else "[ ]"
+                if selected and self.use_color:
+                    row = f"{c_rev}{marker} {t.id}  {box}  {day}  {text}{c_reset}"
+                elif t.status == "done":
+                    row = (
+                        f"{marker} {c_dim}{t.id}{c_reset}  "
+                        f"{c_green}{box}{c_reset}  "
+                        f"{c_dim}{day}  {text}{c_reset}"
+                    )
+                else:
+                    row = (
+                        f"{marker} {c_cyan}{t.id}{c_reset}  "
+                        f"{box}  "
+                        f"{c_dim}{day}{c_reset}  {text}"
+                    )
+                lines.append(row + CLEAR_LINE)
+
+            for _ in range(list_height - (end - self.scroll)):
+                lines.append(CLEAR_LINE)
+
+        lines.append(f"{c_dim}{rule}{c_reset}{CLEAR_LINE}")
+
+        if self.mode == "add":
+            visible_buf = self.input_buf[-(max(10, width - 8)) :]
+            lines.append(f"{c_bold}{c_cyan}add>{c_reset} {visible_buf}{CLEAR_LINE}")
+            help_line = "Enter save | Esc cancel"
+        elif self.mode == "voice_rec":
+            lines.append(f"{c_bold}{c_red}{self.status_msg[:width]}{c_reset}{CLEAR_LINE}")
+            help_line = "Enter/Space stop & transcribe | Esc cancel"
+        elif self.mode == "confirm_rm":
+            lines.append(f"{c_bold}{c_red}{self.status_msg[:width]}{c_reset}{CLEAR_LINE}")
+            help_line = "y confirm delete | any other key cancel"
+        else:
+            if self.status_msg:
+                st_color = c_red if self.status_is_err else c_green
+                lines.append(f"{st_color}{self.status_msg[:width]}{c_reset}{CLEAR_LINE}")
+            else:
+                pos = f"{self.cursor + 1}/{len(vis)}" if vis else "0/0"
+                lines.append(f"{c_dim}{pos}{c_reset}{CLEAR_LINE}")
+            help_line = (
+                "j/k move | a add | v voice | Enter/Space done | x rm | "
+                "1/2/3/Tab filter | r reload | q quit"
+            )
+
+        lines.append(f"{c_dim}{help_line[:width]}{c_reset}{CLEAR_LINE}")
+        return CLEAR_HOME + "\r\n".join(lines)
+
+
+def enable_windows_vt_mode() -> bool:
+    """Enable ANSI/VT100 escape processing on Windows 10+ Console hosts."""
+    if os.name != "nt":
+        return True
+    try:
+        import ctypes
+
+        kernel32 = ctypes.windll.kernel32
+        handle = kernel32.GetStdHandle(-11)  # STD_OUTPUT_HANDLE
+        mode = ctypes.c_uint32()
+        if not kernel32.GetConsoleMode(handle, ctypes.byref(mode)):
+            return False
+        ENABLE_VT = 0x0004
+        return bool(kernel32.SetConsoleMode(handle, mode.value | ENABLE_VT))
+    except Exception:
+        return False
+
+
+def read_key_windows() -> str:
+    import msvcrt
+
+    ch = msvcrt.getwch()
+    if ch in ("\x00", "\xe0"):
+        code = msvcrt.getwch()
+        return {
+            "H": "UP",
+            "P": "DOWN",
+            "K": "LEFT",
+            "M": "RIGHT",
+            "G": "HOME",
+            "O": "END",
+            "I": "PGUP",
+            "Q": "PGDN",
+            "S": "DELETE",
+        }.get(code, "")
+    if ch in ("\r", "\n"):
+        return "ENTER"
+    if ch == "\x1b":
+        return "ESC"
+    if ch in ("\x08", "\x7f"):
+        return "BACKSPACE"
+    if ch == "\t":
+        return "TAB"
+    if ch == "\x03":
+        return "CTRL_C"
+    if ch == "\x04":
+        return "CTRL_D"
+    return ch
+
+
+def read_key_posix(fd: int) -> str:
+    import select
+
+    b = os.read(fd, 1)
+    if not b:
+        return "CTRL_D"
+    if b == b"\x1b":
+        r, _, _ = select.select([fd], [], [], 0.04)
+        if not r:
+            return "ESC"
+        nxt = os.read(fd, 1)
+        if nxt == b"[":
+            seq = os.read(fd, 1)
+            if seq == b"A":
+                return "UP"
+            if seq == b"B":
+                return "DOWN"
+            if seq == b"H":
+                return "HOME"
+            if seq == b"F":
+                return "END"
+            if seq in (b"3", b"5", b"6"):
+                _tilde = os.read(fd, 1)
+                return {b"3": "DELETE", b"5": "PGUP", b"6": "PGDN"}.get(seq, "")
+        return "ESC"
+    if b in (b"\r", b"\n"):
+        return "ENTER"
+    if b in (b"\x7f", b"\x08"):
+        return "BACKSPACE"
+    if b == b"\t":
+        return "TAB"
+    if b == b"\x03":
+        return "CTRL_C"
+    if b == b"\x04":
+        return "CTRL_D"
+    # Accumulate multibyte UTF-8 sequence if needed
+    first = b[0]
+    if first >= 0xC0:
+        extra = 1 if first < 0xE0 else (2 if first < 0xF0 else 3)
+        b += os.read(fd, extra)
+    return b.decode("utf-8", errors="ignore")
+
+
+def run_fullscreen_tui(state: UIState) -> int:
+    def render_now() -> None:
+        cols, rows = shutil.get_terminal_size((80, 24))
+        sys.stdout.write(state.render(cols, rows))
+        if state.mode == "add":
+            sys.stdout.write(CURSOR_SHOW)
+        else:
+            sys.stdout.write(CURSOR_HIDE)
+        sys.stdout.flush()
+
+    state.on_before_transcribe = render_now
+    use_win = os.name == "nt"
+    if use_win:
+        enable_windows_vt_mode()
+        sys.stdout.write(ALT_ON + CURSOR_HIDE)
+        sys.stdout.flush()
+        try:
+            while not state.should_quit:
+                render_now()
+                key = read_key_windows()
+                if key:
+                    state.handle_key(key)
+        finally:
+            if state.mode == "voice_rec" and state.voice_controller is not None:
+                try:
+                    state.voice_controller.cancel_recording()
+                except Exception:
+                    pass
+            sys.stdout.write(CURSOR_SHOW + ALT_OFF)
+            sys.stdout.flush()
+        return 0
+
+    import termios
+    import tty
+
+    fd = sys.stdin.fileno()
+    old_settings = termios.tcgetattr(fd)
+    resized = [False]
+
+    def on_winch(_signum, _frame):
+        resized[0] = True
+
+    def on_term(_signum, _frame):
+        state.should_quit = True
+
+    if hasattr(signal, "SIGWINCH"):
+        signal.signal(signal.SIGWINCH, on_winch)
+    signal.signal(signal.SIGTERM, on_term)
+
+    try:
+        tty.setraw(fd)
+        sys.stdout.write(ALT_ON + CURSOR_HIDE)
+        sys.stdout.flush()
+        while not state.should_quit:
+            resized[0] = False
+            render_now()
+            try:
+                key = read_key_posix(fd)
+            except InterruptedError:
+                continue
+            if key:
+                state.handle_key(key)
+    finally:
+        if state.mode == "voice_rec" and state.voice_controller is not None:
+            try:
+                state.voice_controller.cancel_recording()
+            except Exception:
+                pass
+        termios.tcsetattr(fd, termios.TCSADRAIN, old_settings)
+        sys.stdout.write(CURSOR_SHOW + ALT_OFF)
+        sys.stdout.flush()
+    return 0
+
+
+def run_repl_fallback(state: UIState) -> int:
+    """Line-mode interactive fallback when raw console input is unavailable (e.g. Windows mintty)."""
+    print(f"todo-ui (line mode) - {state.backend.display_target()}")
+    print("Commands: a <text> | v (whisper) | d <id> | rm <id> | open | done | all | r | q\n")
+    while True:
+        vis = state.visible_tasks()
+        if not vis:
+            print(f"  (no {state.filter_mode} tasks)")
+        else:
+            for t in vis:
+                box = "[x]" if t.status == "done" else "[ ]"
+                print(f"  {t.id}  {box}  {t.created[:10]}  {t.display_text}")
+        try:
+            line = input(f"\n[{state.filter_mode}]> ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            return 0
+        if not line:
+            continue
+        if line in ("q", "quit", "exit"):
+            return 0
+        if line in ("open", "done", "all"):
+            state.filter_mode = line
+            continue
+        if line == "r":
+            state.reload()
+            continue
+        if line in ("v", "voice", "whisper"):
+            try:
+                vc = state._get_voice_controller()
+                vc.start_recording()
+                print("Recording... press Enter to stop (Ctrl+C to cancel).")
+                try:
+                    input()
+                except (EOFError, KeyboardInterrupt):
+                    vc.cancel_recording()
+                    print("voice cancelled")
+                    continue
+                print("Transcribing with Whisper...")
+                text = vc.stop_and_transcribe().strip()
+                if not text:
+                    print("whisper: no speech detected")
+                    continue
+                tid, err = state.backend.add(text)
+                print(f"error: {err}" if err else f"added {tid}: {text}")
+                state.reload()
+            except Exception as exc:
+                print(f"whisper error: {exc}")
+            continue
+        if line.startswith("a ") or line.startswith("add "):
+            text = line.split(" ", 1)[1].strip()
+            tid, err = state.backend.add(text)
+            print(f"error: {err}" if err else f"added {tid}")
+            state.reload()
+        elif line.startswith("d ") or line.startswith("done "):
+            tid = line.split(" ", 1)[1].strip()
+            err = state.backend.mark_done(tid)
+            print(f"error: {err}" if err else f"completed {tid}")
+            state.reload()
+        elif line.startswith("rm "):
+            tid = line.split(" ", 1)[1].strip()
+            err = state.backend.remove(tid)
+            print(f"error: {err}" if err else f"removed {tid}")
+            state.reload()
+        else:
+            print("Unknown command. Use: a <text>, v (whisper), d <id>, rm <id>, open, done, all, r, q")
+
+
+def can_use_raw_tui() -> bool:
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        return False
+    if os.name == "nt":
+        return enable_windows_vt_mode()
+    return True
+
+
+def parse_args(argv: List[str]) -> Tuple[Optional[str], bool]:
+    file_override: Optional[str] = None
+    force_repl = False
+    i = 0
+    while i < len(argv):
+        arg = argv[i]
+        if arg in ("-h", "--help"):
+            print(
+                "Usage: todo-ui [-f file] [--line]\n\n"
+                "Minimalist interactive terminal UI backed by bin/todo.\n\n"
+                "Options:\n"
+                "  -f <file>   Override task file path\n"
+                "  --line      Use line-prompt mode instead of fullscreen TUI\n"
+                "  -h, --help  Show this help\n"
+            )
+            sys.exit(0)
+        elif arg == "-f":
+            if i + 1 >= len(argv) or not argv[i + 1]:
+                print("todo-ui: -f requires a file path", file=sys.stderr)
+                sys.exit(64)
+            file_override = argv[i + 1]
+            i += 2
+        elif arg == "--line":
+            force_repl = True
+            i += 1
+        else:
+            print(f"todo-ui: unknown argument: {arg}", file=sys.stderr)
+            sys.exit(64)
+    return file_override, force_repl
+
+
+def main(argv: List[str]) -> int:
+    if hasattr(sys.stdout, "reconfigure"):
+        try:
+            sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+    file_override, force_repl = parse_args(argv)
+    use_color = (not os.environ.get("NO_COLOR")) and (os.environ.get("TERM") != "dumb")
+
+    try:
+        backend = TodoBackend(file_override=file_override)
+    except RuntimeError as exc:
+        print(f"todo-ui: {exc}", file=sys.stderr)
+        return 1
+
+    state = UIState(backend=backend, use_color=use_color)
+    if force_repl or not can_use_raw_tui():
+        return run_repl_fallback(state)
+    return run_fullscreen_tui(state)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

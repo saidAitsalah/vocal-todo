@@ -1,0 +1,1266 @@
+#!/usr/bin/env python3
+"""
+todo-whisper - Voice-to-task command for `todo`, powered by Whisper.
+
+Architecture:
+  - Never reads or writes the task file directly.
+  - Always delegates task creation to `bin/todo add` (preserving atomic
+    rename(2), lockdir concurrency, 0600 permissions, and TSV invariants).
+  - Cross-platform microphone recording:
+      * Windows: sounddevice (if installed) or zero-dependency WinMM MCI via ctypes
+      * Linux/macOS: sounddevice, arecord (ALSA), rec (SoX), or ffmpeg
+  - Flexible Whisper transcription engines (auto-detected or explicitly chosen):
+      1. cmd            Custom command template via TODO_WHISPER_CMD
+      2. faster-whisper Local CTranslate2 Whisper (fast on CPU, no ffmpeg needed for WAV)
+      3. whisper        Local openai-whisper library (no ffmpeg needed for WAV)
+      4. cli            External whisper-cli / whisper.cpp / whisper binary on PATH
+      5. api            OpenAI-compatible Whisper HTTP API (stdlib urllib, zero deps)
+"""
+
+from __future__ import annotations
+
+import ctypes
+import json
+import os
+import re
+import shlex
+import shutil
+import signal
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.request
+import uuid
+import wave
+from typing import Callable, List, Optional, Tuple
+
+ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+TODO_BIN = os.path.join(ROOT_DIR, "bin", "todo")
+
+EX_OK = 0
+EX_USAGE = 64
+EX_UNAVAILABLE = 69
+EX_SOFTWARE = 70
+EX_CANTCREAT = 73
+
+SILENCE_MARKERS = {
+    "",
+    "[blank_audio]",
+    "(blank audio)",
+    "[silence]",
+    "(silence)",
+    "[no speech]",
+    "(no speech)",
+    "[inaudible]",
+    "...",
+}
+
+
+class WhisperError(RuntimeError):
+    """Domain error with an associated CLI exit code."""
+
+    def __init__(self, message: str, exit_code: int = EX_SOFTWARE):
+        super().__init__(message)
+        self.exit_code = exit_code
+
+
+def win_to_posix_path(path: str) -> str:
+    """Convert a Windows path (C:\\foo\\bar) to MSYS/Git-Bash POSIX form (/c/foo/bar)."""
+    if not path:
+        return path
+    m = re.match(r"^([A-Za-z]):[\\/](.*)$", path)
+    if m:
+        drive = m.group(1).lower()
+        rest = m.group(2).replace("\\", "/")
+        return f"/{drive}/{rest}"
+    return path.replace("\\", "/")
+
+
+def posix_to_win_path(path: str) -> str:
+    """Convert an MSYS POSIX path (/c/foo/bar) to Windows form (C:\\foo\\bar) when on Windows."""
+    if os.name != "nt" or not path:
+        return path
+    m = re.match(r"^/([A-Za-z])/(.*)$", path)
+    if m:
+        drive = m.group(1).upper()
+        rest = m.group(2).replace("/", "\\")
+        return f"{drive}:\\{rest}"
+    return path
+
+
+def find_posix_shell() -> Tuple[str, Optional[str]]:
+    """Return (shell_executable, extra_bin_dir_for_PATH)."""
+    env_sh = os.environ.get("TODO_SH")
+    if env_sh and os.path.isfile(env_sh):
+        return env_sh, os.path.dirname(env_sh) if os.name == "nt" else None
+
+    if os.name != "nt":
+        for cand in ("/bin/dash", "/usr/bin/dash", "/bin/sh"):
+            if os.path.isfile(cand):
+                return cand, None
+        found = shutil.which("sh") or "/bin/sh"
+        return found, None
+
+    candidates = [
+        r"C:\Program Files\Git\usr\bin",
+        r"C:\Program Files (x86)\Git\usr\bin",
+        os.path.expandvars(r"%LOCALAPPDATA%\Programs\Git\usr\bin"),
+    ]
+    git_exe = shutil.which("git")
+    if git_exe:
+        git_root = os.path.dirname(os.path.dirname(git_exe))
+        candidates.insert(0, os.path.join(git_root, "usr", "bin"))
+
+    for bin_dir in candidates:
+        for name in ("dash.exe", "sh.exe"):
+            exe = os.path.join(bin_dir, name)
+            if os.path.isfile(exe):
+                return exe, bin_dir
+
+    found = shutil.which("sh")
+    if found:
+        return found, os.path.dirname(found)
+    raise WhisperError(
+        "Could not find a POSIX shell (sh/dash). Install Git for Windows or set TODO_SH.",
+        EX_UNAVAILABLE,
+    )
+
+
+def run_todo_add(
+    tasks: List[str],
+    todo_bin: str = TODO_BIN,
+    file_override: Optional[str] = None,
+) -> Tuple[int, str, str]:
+    """Delegate task creation strictly to `bin/todo add`."""
+    if not tasks:
+        return EX_USAGE, "", "todo: whisper: no tasks to add"
+
+    shell_exe, extra_bin_dir = find_posix_shell()
+    env = dict(os.environ)
+    if os.name == "nt":
+        if extra_bin_dir:
+            env["PATH"] = extra_bin_dir + os.pathsep + env.get("PATH", "")
+        for key in ("TODO_FILE", "XDG_DATA_HOME", "HOME"):
+            if env.get(key):
+                env[key] = win_to_posix_path(env[key])
+        if not env.get("HOME") and env.get("USERPROFILE"):
+            env["HOME"] = win_to_posix_path(env["USERPROFILE"])
+
+    script = win_to_posix_path(todo_bin) if os.name == "nt" else todo_bin
+    cmd = [shell_exe, script]
+    if file_override:
+        f_arg = win_to_posix_path(file_override) if os.name == "nt" else file_override
+        cmd.extend(["-f", f_arg])
+
+    if len(tasks) == 1:
+        cmd.extend(["add", "--", tasks[0]])
+        stdin_data = None
+    else:
+        cmd.extend(["add", "-"])
+        stdin_data = "\n".join(tasks) + "\n"
+
+    proc = subprocess.run(
+        cmd,
+        input=stdin_data,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    return proc.returncode, proc.stdout, proc.stderr.strip()
+
+
+def clean_transcription(raw_text: str) -> str:
+    """Normalize Whisper output and drop empty/silence artifacts."""
+    text = raw_text.replace("\r\n", "\n").replace("\r", "\n").strip()
+    if not text:
+        return ""
+    if text.lower() in SILENCE_MARKERS:
+        return ""
+    # Strip bracketed Whisper non-speech tags like [BLANK_AUDIO] or (music)
+    cleaned = re.sub(r"^\s*(?:\[[^\]]+\]|\([^)]+\))\s*$", "", text, flags=re.IGNORECASE).strip()
+    if not cleaned or cleaned.lower() in SILENCE_MARKERS:
+        return ""
+    # Collapse excess spaces on each line
+    lines = [re.sub(r"[ \t]+", " ", ln).strip() for ln in cleaned.split("\n")]
+    lines = [ln for ln in lines if ln]
+    return "\n".join(lines)
+
+
+def split_tasks(text: str, split_mode: bool = False) -> List[str]:
+    """Turn cleaned transcription into one task (default) or multiple tasks (--split)."""
+    cleaned = clean_transcription(text)
+    if not cleaned:
+        return []
+    if not split_mode:
+        single = re.sub(r"\s+", " ", cleaned).strip()
+        return [single] if single else []
+
+    items: List[str] = []
+    # Split on explicit newlines, semicolons, or sentence boundaries (. ! ?)
+    for line in cleaned.split("\n"):
+        line = re.sub(r"^\s*(?:[-*]|\d+[.)])\s+", "", line).strip()
+        parts = re.split(r"(?:[;]+|(?<=[.!?])\s+)", line)
+        for part in parts:
+            item = part.strip().rstrip(";").strip()
+            # Drop lone trailing period on split items for crisp todo entries
+            if item.endswith(".") and not item.endswith("..."):
+                item = item[:-1].strip()
+            if item:
+                items.append(item)
+    return items
+
+
+def load_wav_float32_16k(wav_path: str):
+    """
+    Read a PCM WAV file using stdlib `wave` and convert to a 16kHz mono float32
+    numpy array without requiring ffmpeg.
+    """
+    import numpy as np
+
+    with wave.open(wav_path, "rb") as wf:
+        n_channels = wf.getnchannels()
+        sampwidth = wf.getsampwidth()
+        framerate = wf.getframerate()
+        n_frames = wf.getnframes()
+        raw = wf.readframes(n_frames)
+
+    if n_frames == 0 or not raw:
+        return np.zeros(0, dtype=np.float32)
+
+    if sampwidth == 1:
+        # 8-bit unsigned PCM
+        data = np.frombuffer(raw, dtype=np.uint8).astype(np.float32)
+        data = (data - 128.0) / 128.0
+    elif sampwidth == 2:
+        data = np.frombuffer(raw, dtype="<i2").astype(np.float32) / 32768.0
+    elif sampwidth == 3:
+        # 24-bit signed little-endian PCM
+        b = np.frombuffer(raw, dtype=np.uint8).reshape(-1, 3)
+        ints = (
+            b[:, 0].astype(np.int32)
+            | (b[:, 1].astype(np.int32) << 8)
+            | (b[:, 2].astype(np.int32) << 16)
+        )
+        ints = np.where(ints >= 0x800000, ints - 0x1000000, ints)
+        data = ints.astype(np.float32) / 8388608.0
+    elif sampwidth == 4:
+        data = np.frombuffer(raw, dtype="<i4").astype(np.float32) / 2147483648.0
+    else:
+        raise WhisperError(f"Unsupported WAV sample width: {sampwidth} bytes")
+
+    if n_channels > 1:
+        data = data.reshape(-1, n_channels).mean(axis=1)
+
+    target_sr = 16000
+    if framerate != target_sr and len(data) > 1:
+        duration = len(data) / float(framerate)
+        target_len = max(1, int(round(duration * target_sr)))
+        x_old = np.linspace(0.0, 1.0, num=len(data), endpoint=False)
+        x_new = np.linspace(0.0, 1.0, num=target_len, endpoint=False)
+        data = np.interp(x_new, x_old, data).astype(np.float32)
+
+    return np.ascontiguousarray(data, dtype=np.float32)
+
+
+def _mci_send(command: str) -> str:
+    """Invoke Windows winmm.dll mciSendStringW and raise WhisperError on failure."""
+    winmm = ctypes.windll.winmm
+    buf = ctypes.create_unicode_buffer(512)
+    rc = winmm.mciSendStringW(command, buf, len(buf), 0)
+    if rc != 0:
+        err_buf = ctypes.create_unicode_buffer(512)
+        winmm.mciGetErrorStringW(rc, err_buf, len(err_buf))
+        raise WhisperError(f"Windows audio recording error ({rc}): {err_buf.value or command}")
+    return buf.value
+
+
+class VoiceRecorder:
+    """
+    Cross-platform microphone recorder producing a temporary 16kHz mono WAV file.
+
+    Lifecycle:
+      rec = VoiceRecorder()
+      rec.start()
+      ...
+      wav_path = rec.stop()   # caller deletes wav_path when done (or calls rec.cleanup())
+    """
+
+    def __init__(self, sample_rate: int = 16000):
+        self.sample_rate = sample_rate
+        self._backend: Optional[str] = None
+        self._tmp_dir: Optional[str] = None
+        self._wav_path: Optional[str] = None
+        self._mci_alias: Optional[str] = None
+        self._proc: Optional[subprocess.Popen] = None
+        self._sd_stream = None
+        self._sd_chunks: List = []
+        self._started_at: float = 0.0
+        self._active: bool = False
+
+    @property
+    def is_recording(self) -> bool:
+        return self._active
+
+    def elapsed(self) -> float:
+        if not self._active:
+            return 0.0
+        return max(0.0, time.monotonic() - self._started_at)
+
+    def start(self) -> None:
+        if self._active:
+            return
+        self._tmp_dir = tempfile.mkdtemp(prefix="todo-whisper-")
+        self._wav_path = os.path.join(self._tmp_dir, "recording.wav")
+        self._started_at = time.monotonic()
+
+        # 1. Prefer sounddevice if installed (clean, low-latency, cross-platform)
+        if self._try_start_sounddevice():
+            self._backend = "sounddevice"
+            self._active = True
+            return
+
+        # 2. Windows native WinMM MCI (zero external dependencies!)
+        if os.name == "nt":
+            self._start_winmm_mci()
+            self._backend = "winmm"
+            self._active = True
+            return
+
+        # 3. POSIX CLI recorders: arecord (ALSA), rec (SoX), ffmpeg
+        if self._try_start_posix_cli():
+            self._active = True
+            return
+
+        self.cleanup()
+        raise WhisperError(
+            "No microphone recorder found. Install `sounddevice` (`pip install sounddevice`), "
+            "or install `arecord` (alsa-utils), `sox`, or `ffmpeg`.",
+            EX_UNAVAILABLE,
+        )
+
+    def _try_start_sounddevice(self) -> bool:
+        try:
+            import sounddevice as sd  # type: ignore
+        except ImportError:
+            return False
+
+        self._sd_chunks = []
+
+        def callback(indata, _frames, _time_info, _status):
+            self._sd_chunks.append(indata.copy())
+
+        try:
+            stream = sd.InputStream(
+                samplerate=self.sample_rate,
+                channels=1,
+                dtype="int16",
+                callback=callback,
+            )
+            stream.start()
+            self._sd_stream = stream
+            return True
+        except Exception:
+            self._sd_stream = None
+            return False
+
+    def _start_winmm_mci(self) -> None:
+        alias = f"todorec_{uuid.uuid4().hex[:8]}"
+        self._mci_alias = alias
+        try:
+            _mci_send(f"open new type waveaudio alias {alias}")
+            # Request 16kHz 16-bit mono PCM; if a driver rejects custom settings, fall back to defaults.
+            try:
+                _mci_send(
+                    f"set {alias} time format ms format tag pcm "
+                    f"bitspersample 16 channels 1 samplespersec {self.sample_rate} "
+                    f"alignment 2 bytespersec {self.sample_rate * 2}"
+                )
+            except WhisperError:
+                pass
+            _mci_send(f"record {alias}")
+        except Exception:
+            try:
+                _mci_send(f"close {alias}")
+            except Exception:
+                pass
+            self._mci_alias = None
+            self.cleanup()
+            raise
+
+    def _try_start_posix_cli(self) -> bool:
+        assert self._wav_path is not None
+        arecord = shutil.which("arecord")
+        if arecord:
+            self._backend = "arecord"
+            self._proc = subprocess.Popen(
+                [
+                    arecord,
+                    "-q",
+                    "-f",
+                    "S16_LE",
+                    "-r",
+                    str(self.sample_rate),
+                    "-c",
+                    "1",
+                    "-t",
+                    "wav",
+                    self._wav_path,
+                ],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+            )
+            return True
+
+        rec = shutil.which("rec")
+        if rec:
+            self._backend = "sox"
+            self._proc = subprocess.Popen(
+                [rec, "-q", "-r", str(self.sample_rate), "-c", "1", "-b", "16", self._wav_path],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+            )
+            return True
+
+        ffmpeg = shutil.which("ffmpeg")
+        if ffmpeg:
+            if sys.platform == "darwin":
+                in_args = ["-f", "avfoundation", "-i", ":0"]
+            else:
+                in_args = ["-f", "pulse", "-i", "default"]
+            self._backend = "ffmpeg"
+            self._proc = subprocess.Popen(
+                [
+                    ffmpeg,
+                    "-y",
+                    "-loglevel",
+                    "error",
+                    *in_args,
+                    "-ac",
+                    "1",
+                    "-ar",
+                    str(self.sample_rate),
+                    self._wav_path,
+                ],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+            )
+            return True
+
+        return False
+
+    def stop(self) -> str:
+        if not self._active:
+            raise WhisperError("Recorder is not active")
+        self._active = False
+        assert self._wav_path is not None
+
+        if self._backend == "sounddevice":
+            import numpy as np
+
+            try:
+                if self._sd_stream is not None:
+                    self._sd_stream.stop()
+                    self._sd_stream.close()
+            finally:
+                self._sd_stream = None
+
+            if self._sd_chunks:
+                pcm = np.concatenate(self._sd_chunks, axis=0)
+            else:
+                pcm = np.zeros((0, 1), dtype=np.int16)
+
+            with wave.open(self._wav_path, "wb") as wf:
+                wf.setnchannels(1)
+                wf.setsampwidth(2)
+                wf.setframerate(self.sample_rate)
+                wf.writeframes(pcm.tobytes())
+            return self._wav_path
+
+        if self._backend == "winmm":
+            alias = self._mci_alias
+            self._mci_alias = None
+            assert alias is not None
+            try:
+                _mci_send(f"stop {alias}")
+                _mci_send(f'save {alias} "{self._wav_path}"')
+            finally:
+                try:
+                    _mci_send(f"close {alias}")
+                except Exception:
+                    pass
+            if not os.path.isfile(self._wav_path) or os.path.getsize(self._wav_path) <= 44:
+                raise WhisperError("No audio was captured from the microphone.")
+            return self._wav_path
+
+        if self._proc is not None:
+            proc = self._proc
+            self._proc = None
+            if self._backend == "ffmpeg" and proc.stdin is not None:
+                try:
+                    proc.stdin.write(b"q\n")
+                    proc.stdin.flush()
+                except Exception:
+                    proc.terminate()
+            else:
+                try:
+                    proc.send_signal(signal.SIGINT)
+                except Exception:
+                    proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=2)
+
+            if not os.path.isfile(self._wav_path) or os.path.getsize(self._wav_path) <= 44:
+                err_txt = ""
+                if proc.stderr is not None:
+                    try:
+                        err_txt = proc.stderr.read().decode("utf-8", errors="replace").strip()
+                    except Exception:
+                        pass
+                raise WhisperError(
+                    f"No audio was captured ({self._backend})"
+                    + (f": {err_txt}" if err_txt else ".")
+                )
+            return self._wav_path
+
+        raise WhisperError("Unknown recorder state")
+
+    def cancel(self) -> None:
+        if self._active:
+            try:
+                if self._backend == "sounddevice" and self._sd_stream is not None:
+                    self._sd_stream.stop()
+                    self._sd_stream.close()
+                    self._sd_stream = None
+                elif self._backend == "winmm" and self._mci_alias:
+                    try:
+                        _mci_send(f"stop {self._mci_alias}")
+                    except Exception:
+                        pass
+                    try:
+                        _mci_send(f"close {self._mci_alias}")
+                    except Exception:
+                        pass
+                    self._mci_alias = None
+                elif self._proc is not None:
+                    self._proc.terminate()
+                    try:
+                        self._proc.wait(timeout=2)
+                    except subprocess.TimeoutExpired:
+                        self._proc.kill()
+                    self._proc = None
+            finally:
+                self._active = False
+        self.cleanup()
+
+    def cleanup(self) -> None:
+        if self._tmp_dir and os.path.isdir(self._tmp_dir):
+            shutil.rmtree(self._tmp_dir, ignore_errors=True)
+        self._tmp_dir = None
+        self._wav_path = None
+
+
+# ---------------------------------------------------------------------------
+# Whisper Transcription Backends
+# ---------------------------------------------------------------------------
+
+
+def _has_module(name: str) -> bool:
+    import importlib.util
+
+    return importlib.util.find_spec(name) is not None
+
+
+def _find_whisper_cli() -> Optional[Tuple[str, str]]:
+    """Return (kind, executable_path) for an installed Whisper CLI binary, if any."""
+    for exe in ("whisper-cli", "whisper-cpp"):
+        found = shutil.which(exe)
+        if found:
+            return ("whisper.cpp", found)
+    found = shutil.which("whisper")
+    if found:
+        return ("openai-whisper-cli", found)
+    return None
+
+
+def _api_key() -> Optional[str]:
+    return os.environ.get("TODO_WHISPER_API_KEY") or os.environ.get("OPENAI_API_KEY")
+
+
+def detect_engine(requested: str = "auto") -> str:
+    """Resolve `requested` engine name to a concrete backend."""
+    req = (requested or "auto").strip().lower()
+    valid = {"auto", "cmd", "faster-whisper", "whisper", "cli", "api"}
+    if req not in valid:
+        raise WhisperError(
+            f"Unknown Whisper engine '{requested}'. Choose from: {', '.join(sorted(valid))}",
+            EX_USAGE,
+        )
+    if req != "auto":
+        return req
+
+    if os.environ.get("TODO_WHISPER_CMD"):
+        return "cmd"
+    if _has_module("faster_whisper"):
+        return "faster-whisper"
+    if _has_module("whisper"):
+        return "whisper"
+    if _find_whisper_cli() is not None:
+        return "cli"
+    if _api_key():
+        return "api"
+
+    raise WhisperError(
+        "No Whisper engine available.\n"
+        "Install local Whisper (recommended, offline):\n"
+        "  pip install faster-whisper\n"
+        "Or install OpenAI Whisper:\n"
+        "  pip install openai-whisper\n"
+        "Or use the Whisper HTTP API:\n"
+        "  set OPENAI_API_KEY=<your-key>  (or TODO_WHISPER_API_KEY + TODO_WHISPER_API_URL)\n"
+        "Or configure a custom command via TODO_WHISPER_CMD.",
+        EX_UNAVAILABLE,
+    )
+
+
+def _transcribe_cmd(audio_path: str, model: str, language: Optional[str]) -> str:
+    template = os.environ.get("TODO_WHISPER_CMD", "").strip()
+    if not template:
+        raise WhisperError("TODO_WHISPER_CMD is not set for engine 'cmd'", EX_USAGE)
+
+    raw_parts = shlex.split(template, posix=(os.name != "nt"))
+    parts: List[str] = []
+    has_placeholder = "{file}" in template
+    for tok in raw_parts:
+        if os.name == "nt" and len(tok) >= 2 and tok[0] == tok[-1] and tok[0] in ('"', "'"):
+            tok = tok[1:-1]
+        tok = (
+            tok.replace("{file}", audio_path)
+            .replace("{model}", model)
+            .replace("{lang}", language or "")
+        )
+        parts.append(tok)
+    if not has_placeholder:
+        parts.append(audio_path)
+
+    proc = subprocess.run(
+        parts,
+        shell=False,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    if proc.returncode != 0:
+        raise WhisperError(
+            f"TODO_WHISPER_CMD failed (exit {proc.returncode}): {proc.stderr.strip() or proc.stdout.strip()}"
+        )
+    return proc.stdout.strip()
+
+
+def _run_faster_whisper(
+    whisper_model_cls,
+    audio_input,
+    model_name: str,
+    device: str,
+    compute_type: str,
+    language: Optional[str],
+) -> str:
+    wm = whisper_model_cls(model_name, device=device, compute_type=compute_type)
+    kwargs = {"beam_size": 5}
+    if language:
+        kwargs["language"] = language
+    segments, _info = wm.transcribe(audio_input, **kwargs)
+    return " ".join(seg.text.strip() for seg in segments if seg.text and seg.text.strip())
+
+
+def _transcribe_faster_whisper(audio_path: str, model_name: str, language: Optional[str]) -> str:
+    try:
+        from faster_whisper import WhisperModel  # type: ignore
+    except ImportError as exc:
+        raise WhisperError(
+            "faster-whisper is not installed. Run: pip install faster-whisper",
+            EX_UNAVAILABLE,
+        ) from exc
+
+    device_pref = os.environ.get("TODO_WHISPER_DEVICE", "auto")
+    compute_pref = os.environ.get("TODO_WHISPER_COMPUTE_TYPE", "default")
+    device = device_pref
+    if device == "auto":
+        # Prefer CPU int8 unless CUDA is explicitly available
+        device = "cpu"
+        try:
+            import ctranslate2  # type: ignore
+
+            if ctranslate2.get_cuda_device_count() > 0:
+                device = "cuda"
+        except Exception:
+            pass
+    compute_type = ("float16" if device == "cuda" else "int8") if compute_pref == "default" else compute_pref
+
+    audio_input = audio_path
+    if audio_path.lower().endswith(".wav"):
+        try:
+            audio_input = load_wav_float32_16k(audio_path)
+        except Exception:
+            audio_input = audio_path
+
+    try:
+        return _run_faster_whisper(WhisperModel, audio_input, model_name, device, compute_type, language)
+    except Exception as exc:
+        # When device="auto" selected CUDA based on GPU presence, CUDA runtime DLLs
+        # (e.g. cublas64_12.dll / cudnn) may still be missing; fall back to CPU int8.
+        if device_pref == "auto" and device == "cuda":
+            cpu_compute = "int8" if compute_pref == "default" else compute_pref
+            return _run_faster_whisper(WhisperModel, audio_input, model_name, "cpu", cpu_compute, language)
+        raise
+
+
+def _transcribe_openai_whisper(audio_path: str, model_name: str, language: Optional[str]) -> str:
+    try:
+        import whisper  # type: ignore
+    except ImportError as exc:
+        raise WhisperError(
+            "openai-whisper is not installed. Run: pip install openai-whisper",
+            EX_UNAVAILABLE,
+        ) from exc
+
+    audio_input = audio_path
+    if audio_path.lower().endswith(".wav"):
+        try:
+            audio_input = load_wav_float32_16k(audio_path)
+        except Exception:
+            audio_input = audio_path
+
+    wm = whisper.load_model(model_name)
+    kwargs = {"fp16": False}
+    if language:
+        kwargs["language"] = language
+    result = wm.transcribe(audio_input, **kwargs)
+    return str(result.get("text", "")).strip()
+
+
+def _transcribe_cli(audio_path: str, model_name: str, language: Optional[str]) -> str:
+    found = _find_whisper_cli()
+    if not found:
+        raise WhisperError(
+            "No Whisper CLI binary (`whisper-cli`, `whisper-cpp`, or `whisper`) found on PATH.",
+            EX_UNAVAILABLE,
+        )
+    kind, exe = found
+    if kind == "whisper.cpp":
+        cmd = [exe, "-f", audio_path, "--no-timestamps"]
+        if os.path.isfile(model_name):
+            cmd.extend(["-m", model_name])
+        if language:
+            cmd.extend(["-l", language])
+        proc = subprocess.run(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        if proc.returncode != 0:
+            raise WhisperError(f"{exe} failed: {proc.stderr.strip()}")
+        return proc.stdout.strip()
+
+    # openai-whisper CLI: writes <stem>.txt into output_dir
+    out_dir = tempfile.mkdtemp(prefix="todo-whisper-cli-")
+    try:
+        cmd = [
+            exe,
+            audio_path,
+            "--model",
+            model_name,
+            "--output_format",
+            "txt",
+            "--output_dir",
+            out_dir,
+            "--fp16",
+            "False",
+        ]
+        if language:
+            cmd.extend(["--language", language])
+        proc = subprocess.run(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        if proc.returncode != 0:
+            raise WhisperError(f"whisper CLI failed: {proc.stderr.strip()}")
+        stem = os.path.splitext(os.path.basename(audio_path))[0]
+        txt_path = os.path.join(out_dir, stem + ".txt")
+        if os.path.isfile(txt_path):
+            with open(txt_path, "r", encoding="utf-8", errors="replace") as f:
+                return f.read().strip()
+        return proc.stdout.strip()
+    finally:
+        shutil.rmtree(out_dir, ignore_errors=True)
+
+
+def _transcribe_api(
+    audio_path: str,
+    model_name: str,
+    language: Optional[str],
+    model_was_explicit: bool = False,
+) -> str:
+    key = _api_key()
+    if not key:
+        raise WhisperError(
+            "Whisper API key missing. Set OPENAI_API_KEY or TODO_WHISPER_API_KEY.",
+            EX_UNAVAILABLE,
+        )
+    url = os.environ.get(
+        "TODO_WHISPER_API_URL", "https://api.openai.com/v1/audio/transcriptions"
+    )
+    api_model = model_name if model_was_explicit else os.environ.get("TODO_WHISPER_MODEL", "whisper-1")
+    if api_model in ("tiny", "base", "small", "medium", "large", "large-v3"):
+        api_model = "whisper-1"
+
+    boundary = f"----TodoWhisper{uuid.uuid4().hex}"
+    filename = os.path.basename(audio_path)
+    ext = os.path.splitext(filename)[1].lower()
+    content_type = {
+        ".wav": "audio/wav",
+        ".mp3": "audio/mpeg",
+        ".m4a": "audio/mp4",
+        ".ogg": "audio/ogg",
+        ".webm": "audio/webm",
+        ".flac": "audio/flac",
+    }.get(ext, "application/octet-stream")
+
+    with open(audio_path, "rb") as f:
+        audio_bytes = f.read()
+
+    body = bytearray()
+
+    def add_field(name: str, value: str) -> None:
+        body.extend(f"--{boundary}\r\n".encode("ascii"))
+        body.extend(
+            f'Content-Disposition: form-data; name="{name}"\r\n\r\n{value}\r\n'.encode("utf-8")
+        )
+
+    add_field("model", api_model)
+    add_field("response_format", "json")
+    if language:
+        add_field("language", language)
+
+    body.extend(f"--{boundary}\r\n".encode("ascii"))
+    body.extend(
+        f'Content-Disposition: form-data; name="file"; filename="{filename}"\r\n'
+        f"Content-Type: {content_type}\r\n\r\n".encode("utf-8")
+    )
+    body.extend(audio_bytes)
+    body.extend(f"\r\n--{boundary}--\r\n".encode("ascii"))
+
+    req = urllib.request.Request(
+        url,
+        data=bytes(body),
+        method="POST",
+        headers={
+            "Authorization": f"Bearer {key}",
+            "Content-Type": f"multipart/form-data; boundary={boundary}",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=120) as resp:
+            payload = resp.read().decode("utf-8", errors="replace")
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", errors="replace")
+        raise WhisperError(f"Whisper API HTTP {exc.code}: {detail}") from exc
+    except urllib.error.URLError as exc:
+        raise WhisperError(f"Whisper API connection failed: {exc.reason}") from exc
+
+    try:
+        data = json.loads(payload)
+        return str(data.get("text", "")).strip()
+    except json.JSONDecodeError:
+        return payload.strip()
+
+
+def transcribe_audio(
+    audio_path: str,
+    model: str = "base",
+    language: Optional[str] = None,
+    engine: str = "auto",
+    model_was_explicit: bool = False,
+) -> Tuple[str, str]:
+    """
+    Transcribe `audio_path` using the resolved Whisper engine.
+    Returns (transcribed_text, resolved_engine_name).
+    """
+    resolved = detect_engine(engine)
+    if resolved == "cmd":
+        raw = _transcribe_cmd(audio_path, model, language)
+    elif resolved == "faster-whisper":
+        raw = _transcribe_faster_whisper(audio_path, model, language)
+    elif resolved == "whisper":
+        raw = _transcribe_openai_whisper(audio_path, model, language)
+    elif resolved == "cli":
+        raw = _transcribe_cli(audio_path, model, language)
+    elif resolved == "api":
+        raw = _transcribe_api(audio_path, model, language, model_was_explicit=model_was_explicit)
+    else:
+        raise WhisperError(f"Unsupported engine: {resolved}", EX_USAGE)
+    return clean_transcription(raw), resolved
+
+
+# ---------------------------------------------------------------------------
+# Reusable Voice Controller (used by bin/todo-ui and testable via mocking)
+# ---------------------------------------------------------------------------
+
+
+class VoiceController:
+    """High-level start/stop/transcribe facade used by todo-ui."""
+
+    def __init__(
+        self,
+        model: Optional[str] = None,
+        language: Optional[str] = None,
+        engine: Optional[str] = None,
+    ):
+        self.model = model or os.environ.get("TODO_WHISPER_MODEL", "base")
+        self.language = language or os.environ.get("TODO_WHISPER_LANG") or None
+        self.engine = engine or os.environ.get("TODO_WHISPER_ENGINE", "auto")
+        self._recorder: Optional[VoiceRecorder] = None
+
+    def preflight(self) -> str:
+        """Verify a Whisper engine is configured before recording starts."""
+        return detect_engine(self.engine)
+
+    def start_recording(self) -> None:
+        self.preflight()
+        rec = VoiceRecorder()
+        rec.start()
+        self._recorder = rec
+
+    def cancel_recording(self) -> None:
+        if self._recorder is not None:
+            self._recorder.cancel()
+            self._recorder = None
+
+    def stop_and_transcribe(self) -> str:
+        if self._recorder is None:
+            raise WhisperError("Not currently recording")
+        rec = self._recorder
+        self._recorder = None
+        try:
+            wav_path = rec.stop()
+            text, _eng = transcribe_audio(
+                wav_path,
+                model=self.model,
+                language=self.language,
+                engine=self.engine,
+                model_was_explicit=bool(os.environ.get("TODO_WHISPER_MODEL")),
+            )
+            return re.sub(r"\s+", " ", text).strip()
+        finally:
+            rec.cleanup()
+
+
+# ---------------------------------------------------------------------------
+# CLI Driver
+# ---------------------------------------------------------------------------
+
+
+def usage() -> str:
+    return (
+        "Usage:\n"
+        "  todo [-f file] whisper [options]\n\n"
+        "Record speech from your microphone (or pass an audio file), transcribe it\n"
+        "with Whisper, and add the task(s) via `todo add`.\n\n"
+        "Options:\n"
+        "  -f <file>               Override task file path\n"
+        "  -a, --audio <path>      Transcribe an existing audio file instead of recording\n"
+        "  -d, --duration <secs>   Record for a fixed duration (default: press Enter to stop)\n"
+        "  -l, --language <code>   Whisper language hint (e.g. en, fr, es; default: auto)\n"
+        "  -m, --model <name>      Whisper model (default: base or TODO_WHISPER_MODEL)\n"
+        "  -e, --engine <name>     Engine: auto | faster-whisper | whisper | cli | api | cmd\n"
+        "  --split                 Split speech into multiple tasks (by sentence / newline)\n"
+        "  -y, --yes               Add immediately without interactive confirmation\n"
+        "  --dry-run               Print transcribed task(s) without modifying the todo file\n"
+        "  -h, --help              Show this help\n\n"
+        "Environment:\n"
+        "  TODO_WHISPER_ENGINE     Default engine (default: auto)\n"
+        "  TODO_WHISPER_MODEL      Default model (default: base)\n"
+        "  TODO_WHISPER_LANG       Default language code (e.g. fr, en)\n"
+        "  TODO_WHISPER_API_KEY    API key for Whisper HTTP API (fallback: OPENAI_API_KEY)\n"
+        "  TODO_WHISPER_API_URL    Whisper API endpoint (default: OpenAI)\n"
+        "  TODO_WHISPER_CMD        Custom transcription command ({file} placeholder)\n"
+    )
+
+
+def parse_args(argv: List[str]) -> dict:
+    opts = {
+        "file_override": None,
+        "audio_path": None,
+        "duration": None,
+        "language": os.environ.get("TODO_WHISPER_LANG") or None,
+        "model": os.environ.get("TODO_WHISPER_MODEL", "base"),
+        "model_explicit": bool(os.environ.get("TODO_WHISPER_MODEL")),
+        "engine": os.environ.get("TODO_WHISPER_ENGINE", "auto"),
+        "split": False,
+        "yes": False,
+        "dry_run": False,
+    }
+
+    i = 0
+    while i < len(argv):
+        arg = argv[i]
+        if arg in ("-h", "--help"):
+            print(usage(), end="")
+            sys.exit(EX_OK)
+        elif arg in ("-f", "--file-db"):
+            if i + 1 >= len(argv) or not argv[i + 1]:
+                raise WhisperError("whisper: -f requires a file path", EX_USAGE)
+            opts["file_override"] = posix_to_win_path(argv[i + 1])
+            i += 2
+        elif arg in ("-a", "--audio"):
+            if i + 1 >= len(argv) or not argv[i + 1]:
+                raise WhisperError("whisper: --audio requires an audio file path", EX_USAGE)
+            opts["audio_path"] = posix_to_win_path(argv[i + 1])
+            i += 2
+        elif arg in ("-d", "--duration"):
+            if i + 1 >= len(argv) or not argv[i + 1]:
+                raise WhisperError("whisper: --duration requires seconds", EX_USAGE)
+            try:
+                dur = float(argv[i + 1])
+                if dur <= 0:
+                    raise ValueError()
+            except ValueError:
+                raise WhisperError("whisper: --duration must be a positive number", EX_USAGE)
+            opts["duration"] = dur
+            i += 2
+        elif arg in ("-l", "--language"):
+            if i + 1 >= len(argv) or not argv[i + 1]:
+                raise WhisperError("whisper: --language requires a language code", EX_USAGE)
+            opts["language"] = argv[i + 1]
+            i += 2
+        elif arg in ("-m", "--model"):
+            if i + 1 >= len(argv) or not argv[i + 1]:
+                raise WhisperError("whisper: --model requires a model name", EX_USAGE)
+            opts["model"] = argv[i + 1]
+            opts["model_explicit"] = True
+            i += 2
+        elif arg in ("-e", "--engine"):
+            if i + 1 >= len(argv) or not argv[i + 1]:
+                raise WhisperError("whisper: --engine requires an engine name", EX_USAGE)
+            opts["engine"] = argv[i + 1]
+            i += 2
+        elif arg == "--split":
+            opts["split"] = True
+            i += 1
+        elif arg in ("-y", "--yes"):
+            opts["yes"] = True
+            i += 1
+        elif arg == "--dry-run":
+            opts["dry_run"] = True
+            i += 1
+        else:
+            raise WhisperError(f"whisper: unknown option: {arg}", EX_USAGE)
+
+    return opts
+
+
+def record_interactive(duration: Optional[float]) -> Tuple[VoiceRecorder, str]:
+    rec = VoiceRecorder()
+    rec.start()
+    try:
+        if duration is not None:
+            print(
+                f"Recording for {duration:.1f}s... (Ctrl+C to cancel)",
+                file=sys.stderr,
+                flush=True,
+            )
+            time.sleep(duration)
+        else:
+            print(
+                "Recording... speak your task, then press Enter to stop (Ctrl+C to cancel).",
+                file=sys.stderr,
+                flush=True,
+            )
+            # Show a lightweight live timer on stderr TTY while waiting for Enter
+            stop_ev = threading.Event()
+            show_timer = sys.stderr.isatty()
+
+            def timer_loop() -> None:
+                start = time.monotonic()
+                while not stop_ev.is_set():
+                    elapsed = time.monotonic() - start
+                    print(f"\r  [REC {elapsed:04.1f}s] ", end="", file=sys.stderr, flush=True)
+                    stop_ev.wait(0.2)
+                print("\r" + " " * 20 + "\r", end="", file=sys.stderr, flush=True)
+
+            t = None
+            if show_timer:
+                t = threading.Thread(target=timer_loop, daemon=True)
+                t.start()
+            try:
+                input()
+            finally:
+                stop_ev.set()
+                if t is not None:
+                    t.join(timeout=1.0)
+
+        wav_path = rec.stop()
+        return rec, wav_path
+    except KeyboardInterrupt:
+        rec.cancel()
+        raise
+
+
+def confirm_tasks_interactive(tasks: List[str]) -> Optional[List[str]]:
+    """Prompt user on TTY to confirm, edit, or cancel transcribed tasks."""
+    while True:
+        print("\nTranscribed task(s):", file=sys.stderr)
+        for idx, task in enumerate(tasks, 1):
+            prefix = f"  {idx}. " if len(tasks) > 1 else "  > "
+            print(f"{prefix}{task}", file=sys.stderr)
+        print("Add task(s)? [Enter/y] yes | [e] edit | [n] cancel: ", end="", file=sys.stderr, flush=True)
+        try:
+            choice = input().strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            print(file=sys.stderr)
+            return None
+
+        if choice in ("", "y", "yes"):
+            return tasks
+        if choice in ("n", "no", "q"):
+            return None
+        if choice in ("e", "edit"):
+            edited: List[str] = []
+            for idx, task in enumerate(tasks, 1):
+                prompt = f"Edit task {idx} (blank to skip) [{task}]: " if len(tasks) > 1 else f"Edit task [{task}]: "
+                print(prompt, end="", file=sys.stderr, flush=True)
+                try:
+                    new_val = input().strip()
+                except (EOFError, KeyboardInterrupt):
+                    print(file=sys.stderr)
+                    return None
+                if new_val:
+                    edited.append(new_val)
+                elif len(tasks) == 1:
+                    edited.append(task)
+            if not edited:
+                return None
+            tasks = edited
+            continue
+        print("Please press Enter/y, e, or n.", file=sys.stderr)
+
+
+def main(argv: List[str]) -> int:
+    if hasattr(sys.stdout, "reconfigure"):
+        try:
+            sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+            sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+
+    try:
+        opts = parse_args(argv)
+    except WhisperError as exc:
+        print(f"todo: {exc}", file=sys.stderr)
+        return exc.exit_code
+
+    # Validate Whisper engine BEFORE starting recording so user fails fast
+    try:
+        resolved_engine = detect_engine(opts["engine"])
+    except WhisperError as exc:
+        print(f"todo: {exc}", file=sys.stderr)
+        return exc.exit_code
+
+    rec: Optional[VoiceRecorder] = None
+    try:
+        if opts["audio_path"]:
+            audio_path = opts["audio_path"]
+            if not os.path.isfile(audio_path):
+                print(f"todo: whisper: audio file not found: {audio_path}", file=sys.stderr)
+                return EX_CANTCREAT
+        else:
+            try:
+                rec, audio_path = record_interactive(opts["duration"])
+            except KeyboardInterrupt:
+                print("\ntodo: whisper: cancelled", file=sys.stderr)
+                return 130
+
+        if sys.stderr.isatty():
+            print(
+                f"Transcribing with Whisper ({resolved_engine}, model={opts['model']})...",
+                file=sys.stderr,
+                flush=True,
+            )
+
+        text, _eng = transcribe_audio(
+            audio_path,
+            model=opts["model"],
+            language=opts["language"],
+            engine=resolved_engine,
+            model_was_explicit=opts["model_explicit"],
+        )
+        tasks = split_tasks(text, split_mode=opts["split"])
+        if not tasks:
+            print("todo: whisper: no speech detected", file=sys.stderr)
+            return EX_USAGE
+
+        if opts["dry_run"]:
+            for task in tasks:
+                print(task)
+            return EX_OK
+
+        interactive = sys.stdin.isatty() and sys.stdout.isatty() and not opts["yes"]
+        if interactive:
+            confirmed = confirm_tasks_interactive(tasks)
+            if not confirmed:
+                print("todo: whisper: cancelled", file=sys.stderr)
+                return EX_OK
+            tasks = confirmed
+
+        todo_bin = os.environ.get("TODO_BIN", TODO_BIN)
+        rc, out, err = run_todo_add(
+            tasks,
+            todo_bin=todo_bin,
+            file_override=opts["file_override"],
+        )
+        if rc != 0:
+            print(err or f"todo: whisper: add failed (exit {rc})", file=sys.stderr)
+            return rc
+
+        ids = [ln.strip() for ln in out.splitlines() if ln.strip()]
+        for tid in ids:
+            print(tid)
+        if sys.stderr.isatty():
+            for tid, task in zip(ids, tasks):
+                print(f"Added {tid}: {task}", file=sys.stderr)
+        return EX_OK
+
+    except WhisperError as exc:
+        print(f"todo: whisper: {exc}", file=sys.stderr)
+        return exc.exit_code
+    except KeyboardInterrupt:
+        print("\ntodo: whisper: cancelled", file=sys.stderr)
+        return 130
+    finally:
+        if rec is not None:
+            rec.cleanup()
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
